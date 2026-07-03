@@ -155,7 +155,7 @@ if trx_file:
     # VOUCHER SUMMARY (Untuk tampilan Summary WA)
     # ==========================================
     
-    voucher_total = round(trx["Voucher_Allocated"].sum())
+    voucher_total = trx["Voucher_Allocated"].sum()
 
     # ==========================================
     # MERGE MASTER
@@ -190,14 +190,15 @@ if trx_file:
         .str.contains("ERLASS", case=False, na=False)
     ]
 
-    twomedison = trx[
+    # Filter khusus untuk 2MADISON
+    twomadison = trx[
         trx["Brand Name"]
         .astype(str)
         .str.contains("2MADISON", case=False, na=False)
     ]
 
-    # Gabungkan index pengecualian agar tidak terhitung ganda di Erlangga Utama
-    excluded_idx = merchandise.index.union(suma.index).union(erlass.index).union(twomedison.index)
+    # Gabungkan semua indeks yang harus dikecualikan dari Buku Erlangga umum
+    excluded_idx = merchandise.index.union(suma.index).union(erlass.index).union(twomadison.index)
     erlangga = trx.drop(excluded_idx, errors="ignore")
 
     # ==========================================
@@ -213,7 +214,7 @@ if trx_file:
     qty_suma, total_suma = get_summary(suma)
     qty_merch, total_merch = get_summary(merchandise)
     qty_erlass, total_erlass = get_summary(erlass)
-    qty_twomedison, total_twomedison = get_summary(twomedison)
+    qty_2madison, total_2madison = get_summary(twomadison)
 
     # ==========================================
     # SPECIAL BUNDLE REPORT
@@ -253,7 +254,8 @@ if trx_file:
     # TOTAL PENJUALAN
     # ==========================================
 
-    total_penjualan = total_erlangga + total_suma + total_merch + total_erlass + total_twomedison
+    # Tambahkan total_2madison ke total akhir penjualan pameran
+    total_penjualan = total_erlangga + total_suma + total_merch + total_erlass + total_2madison
 
     # ==========================================
     # OUTPUT WA
@@ -268,7 +270,7 @@ Berikut kami sampaikan closing Pameran Jakarta Fair Kemayoran hari {tanggal_text
 
 Cash : {rupiah(cash)}
 Card : {rupiah(card)}
-Voucher : {rupiah(voucher_total)}
+Voucher (sudah masuk omzet brand) : {rupiah(voucher_total)}
 
 Qty Buku Erlangga : {int(qty_erlangga)} exp
 Total : {rupiah(total_erlangga)}
@@ -282,8 +284,8 @@ Total : {rupiah(total_merch)}
 Qty Erlass : {int(qty_erlass)} pcs
 Total : {rupiah(total_erlass)}
 
-Qty 2MADISON : {int(qty_twomedison)} pcs
-Total : {rupiah(total_twomedison)}
+Qty 2MADISON : {int(qty_2madison)} pcs
+Total : {rupiah(total_2madison)}
 """
 
     if len(bundle_report) > 0:
