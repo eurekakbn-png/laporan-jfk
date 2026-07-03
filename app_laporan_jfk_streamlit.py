@@ -38,7 +38,6 @@ def safe_numeric(series):
 @st.cache_data
 def load_master():
     df = pd.read_csv(MASTER_FILE)
-    # Pastikan SKU berupa string bersih tanpa spasi hantu
     df["SKU"] = df["SKU"].astype(str).str.strip()
     return df
 
@@ -64,7 +63,6 @@ if trx_file:
 
     trx = pd.read_csv(trx_file)
     
-    # Bersihkan SKU di transaksi agar cocok saat merge
     if "SKU" in trx.columns:
         trx["SKU"] = trx["SKU"].astype(str).str.strip()
 
@@ -88,15 +86,12 @@ if trx_file:
             .tolist()
         )
 
-        # Voucher ERL selalu 100.000
         if "Voucher ERL 100K".lower() in discount_text.lower():
             voucher_receipt += 100000
 
-        # Voucher KOL selalu 500.000
         if "Voucher KOL 500K JAKFAIR 2026".lower() in discount_text.lower():
             voucher_receipt += 500000
 
-        # DISKON CUSTOM
         custom_rows = grp[
             grp["Discount Applied"]
             .astype(str)
@@ -150,7 +145,7 @@ if trx_file:
     )
 
     # ==========================================
-    # PAYMENT (Tetap menggunakan TOTAL_NET karena uang asli yang masuk)
+    # PAYMENT
     # ==========================================
 
     payment = trx["Payment Method"].astype(str).str.lower()
@@ -159,7 +154,7 @@ if trx_file:
     card = trx.loc[payment != "cash", "TOTAL_NET"].sum()
 
     # ==========================================
-    # VOUCHER SUMMARY (Untuk tampilan Summary WA)
+    # VOUCHER SUMMARY
     # ==========================================
     
     voucher_total = trx["Voucher_Allocated"].sum()
@@ -176,28 +171,20 @@ if trx_file:
     )
 
     # ==========================================
-    # CATEGORY SPLITTING (Pencarian Kebal Laporan)
+    # CATEGORY SPLITTING
     # ==========================================
 
-    # Ambil teks strings dari kolom transaksi harian untuk filter
     item_names = trx["Items"].astype(str).str.lower()
     
-    # Ambil data Brand dari kolom transaksi asli ("Brand") ATAU hasil master ("Brand Name")
     brand_trx = trx["Brand"].astype(str).str.lower() if "Brand" in trx.columns else pd.Series("", index=trx.index)
     brand_master = trx["Brand Name"].astype(str).str.lower() if "Brand Name" in trx.columns else pd.Series("", index=trx.index)
     
     category_masters = trx["Category_MASTER"].astype(str).str.lower()
 
-    # 1. Merchandise
     merchandise = trx[category_masters.str.contains("merchandise", na=False)]
-
-    # 2. Suma
     suma = trx[brand_trx.str.contains("suma", na=False) | brand_master.str.contains("suma", na=False)]
-
-    # 3. Erlass
     erlass = trx[brand_trx.str.contains("erlass", na=False) | brand_master.str.contains("erlass", na=False)]
 
-    # 4. 2MADISON (DIAMANKAN: Cek kata 'madison' di Kolom Transaksi Brand, Master Brand Name, maupun Nama Items)
     is_2madison = (
         brand_trx.str.contains("madison", na=False) | 
         brand_master.str.contains("madison", na=False) | 
@@ -205,7 +192,6 @@ if trx_file:
     )
     twomadison = trx[is_2madison]
 
-    # Gabungkan semua indeks non-Buku Erlangga agar tidak tumpang tindih
     excluded_idx = merchandise.index.union(suma.index).union(erlass.index).union(twomadison.index)
     erlangga = trx.drop(excluded_idx, errors="ignore")
 
@@ -249,12 +235,29 @@ if trx_file:
     customer = math.ceil(transaksi * 1.2)
 
     # ==========================================
-    # DATE
+    # DATE FORMATTING (MM/DD/YYYY & INDONESIAN DAY)
     # ==========================================
 
     try:
-        tgl = pd.to_datetime(trx["Date"].iloc[0])
-        tanggal_text = tgl.strftime("%d %B %Y")
+        # Membaca format MM/DD/YYYY secara eksplisit
+        tgl = pd.to_datetime(trx["Date"].iloc[0], format="%m/%d/%Y", errors="coerce")
+        if pd.isna(tgl):
+            # Fallback otomatis jika ada variasi format di baris lain
+            tgl = pd.to_datetime(trx["Date"].iloc[0], errors="coerce")
+            
+        hari_indo = {
+            "Monday": "Senin", "Tuesday": "Selasa", "Wednesday": "Rabu", 
+            "Thursday": "Kamis", "Friday": "Jumat", "Saturday": "Sabtu", "Sunday": "Minggu"
+        }
+        bulan_indo = {
+            1: "Januari", 2: "Februari", 3: "Maret", 4: "April", 5: "Mei", 6: "Juni",
+            7: "Juli", 8: "Agustus", 9: "September", 10: "Oktober", 11: "November", 12: "Desember"
+        }
+        
+        nama_hari = hari_indo.get(tgl.strftime("%A"), "")
+        nama_bulan = bulan_indo.get(tgl.month, "")
+        
+        tanggal_text = f"{nama_hari} {tgl.day} {nama_bulan} {tgl.year}"
     except:
         tanggal_text = "-"
 
@@ -273,7 +276,7 @@ Bapak Willy ysh,
 Bapak Adriansyah ysh,
 Bapak Sigit ysh,
 
-Berikut kami sampaikan closing Pameran Jakarta Fair Kemayoran hari {tanggal_text} bandwidth total penjualan sebagai berikut:
+Berikut kami sampaikan closing Pameran Jakarta Fair Kemayoran hari {tanggal_text} dengan total penjualan sebagai berikut:
 
 Cash : {rupiah(cash)}
 Card : {rupiah(card)}
