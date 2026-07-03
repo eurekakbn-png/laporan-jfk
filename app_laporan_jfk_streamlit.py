@@ -37,7 +37,10 @@ def safe_numeric(series):
 
 @st.cache_data
 def load_master():
-    return pd.read_csv(MASTER_FILE)
+    df = pd.read_csv(MASTER_FILE)
+    # Pastikan SKU berupa string bersih tanpa spasi hantu
+    df["SKU"] = df["SKU"].astype(str).str.strip()
+    return df
 
 @st.cache_data
 def load_bundle():
@@ -60,6 +63,10 @@ if trx_file:
     bundle_master = load_bundle()
 
     trx = pd.read_csv(trx_file)
+    
+    # Bersihkan SKU di transaksi agar cocok saat merge
+    if "SKU" in trx.columns:
+        trx["SKU"] = trx["SKU"].astype(str).str.strip()
 
     # 1. Hitung TOTAL dasar (Net Sales + Tax) per baris item
     trx["TOTAL_NET"] = safe_numeric(trx["Net Sales"]) + safe_numeric(trx["Tax"])
@@ -169,35 +176,36 @@ if trx_file:
     )
 
     # ==========================================
-    # CATEGORY SPLITTING
+    # CATEGORY SPLITTING (Pencarian Kebal Laporan)
     # ==========================================
 
-    merchandise = trx[
-        trx["Category_MASTER"]
-        .astype(str)
-        .str.contains("1702 MERCHANDISE EDISI ERLANGGA", case=False, na=False)
-    ]
+    # Ambil teks strings dari kolom transaksi harian untuk filter
+    item_names = trx["Items"].astype(str).str.lower()
+    
+    # Ambil data Brand dari kolom transaksi asli ("Brand") ATAU hasil master ("Brand Name")
+    brand_trx = trx["Brand"].astype(str).str.lower() if "Brand" in trx.columns else pd.Series("", index=trx.index)
+    brand_master = trx["Brand Name"].astype(str).str.lower() if "Brand Name" in trx.columns else pd.Series("", index=trx.index)
+    
+    category_masters = trx["Category_MASTER"].astype(str).str.lower()
 
-    suma = trx[
-        trx["Brand Name"]
-        .astype(str)
-        .str.contains("SUMA", case=False, na=False)
-    ]
+    # 1. Merchandise
+    merchandise = trx[category_masters.str.contains("merchandise", na=False)]
 
-    erlass = trx[
-        trx["Brand Name"]
-        .astype(str)
-        .str.contains("ERLASS", case=False, na=False)
-    ]
+    # 2. Suma
+    suma = trx[brand_trx.str.contains("suma", na=False) | brand_master.str.contains("suma", na=False)]
 
-    # Filter khusus untuk 2MADISON
-    twomadison = trx[
-        trx["Brand Name"]
-        .astype(str)
-        .str.contains("2MADISON", case=False, na=False)
-    ]
+    # 3. Erlass
+    erlass = trx[brand_trx.str.contains("erlass", na=False) | brand_master.str.contains("erlass", na=False)]
 
-    # Gabungkan semua indeks yang harus dikecualikan dari Buku Erlangga umum
+    # 4. 2MADISON (DIAMANKAN: Cek kata 'madison' di Kolom Transaksi Brand, Master Brand Name, maupun Nama Items)
+    is_2madison = (
+        brand_trx.str.contains("madison", na=False) | 
+        brand_master.str.contains("madison", na=False) | 
+        item_names.str.contains("madison", na=False)
+    )
+    twomadison = trx[is_2madison]
+
+    # Gabungkan semua indeks non-Buku Erlangga agar tidak tumpang tindih
     excluded_idx = merchandise.index.union(suma.index).union(erlass.index).union(twomadison.index)
     erlangga = trx.drop(excluded_idx, errors="ignore")
 
@@ -254,7 +262,6 @@ if trx_file:
     # TOTAL PENJUALAN
     # ==========================================
 
-    # Tambahkan total_2madison ke total akhir penjualan pameran
     total_penjualan = total_erlangga + total_suma + total_merch + total_erlass + total_2madison
 
     # ==========================================
@@ -266,7 +273,7 @@ Bapak Willy ysh,
 Bapak Adriansyah ysh,
 Bapak Sigit ysh,
 
-Berikut kami sampaikan closing Pameran Jakarta Fair Kemayoran hari {tanggal_text} dengan total penjualan sebagai berikut:
+Berikut kami sampaikan closing Pameran Jakarta Fair Kemayoran hari {tanggal_text} bandwidth total penjualan sebagai berikut:
 
 Cash : {rupiah(cash)}
 Card : {rupiah(card)}
