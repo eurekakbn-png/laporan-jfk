@@ -235,15 +235,12 @@ if trx_file:
     customer = math.ceil(transaksi * 1.2)
 
     # ==========================================
-    # DATE FORMATTING (MM/DD/YYYY & INDONESIAN DAY)
+    # DATE FORMATTING (FIXED FOR DD-MM-YYYY)
     # ==========================================
 
     try:
-        # Membaca format MM/DD/YYYY secara eksplisit
-        tgl = pd.to_datetime(trx["Date"].iloc[0], format="%m/%d/%Y", errors="coerce")
-        if pd.isna(tgl):
-            # Fallback otomatis jika ada variasi format di baris lain
-            tgl = pd.to_datetime(trx["Date"].iloc[0], errors="coerce")
+        # Menggunakan dayfirst=True agar mendahulukan Hari, baru Bulan (Sesuai format Moka POS Indonesia)
+        tgl = pd.to_datetime(trx["Date"].iloc[0], dayfirst=True, errors="coerce")
             
         hari_indo = {
             "Monday": "Senin", "Tuesday": "Selasa", "Wednesday": "Rabu", 
