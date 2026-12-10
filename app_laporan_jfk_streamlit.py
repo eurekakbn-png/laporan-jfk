@@ -67,6 +67,33 @@ def rupiah(value: float) -> str:
     return f"Rp{value:,.0f}".replace(",", ".")
 
 
+def rupiah_wa(value: float) -> str:
+    """Format Rupiah untuk pesan WhatsApp, dengan spasi setelah Rp."""
+    return f"Rp {value:,.0f}".replace(",", ".")
+
+
+INDONESIAN_MONTHS = {
+    1: "Januari", 2: "Februari", 3: "Maret", 4: "April",
+    5: "Mei", 6: "Juni", 7: "Juli", 8: "Agustus",
+    9: "September", 10: "Oktober", 11: "November", 12: "Desember",
+}
+
+
+def format_date_id(value) -> str:
+    date_value = pd.Timestamp(value)
+    return f"{date_value.day:02d} {INDONESIAN_MONTHS[date_value.month]} {date_value.year}"
+
+
+def format_date_span(start_value, end_value) -> str:
+    start = pd.Timestamp(start_value)
+    end = pd.Timestamp(end_value)
+    if start.date() == end.date():
+        return format_date_id(start)
+    if start.month == end.month and start.year == end.year:
+        return f"{start.day:02d}-{end.day:02d} {INDONESIAN_MONTHS[end.month]} {end.year}"
+    return f"{format_date_id(start)} - {format_date_id(end)}"
+
+
 def normalize_text(series: pd.Series) -> pd.Series:
     return series.fillna("").astype(str).str.strip()
 
@@ -454,80 +481,91 @@ def summarize_scope(data: pd.DataFrame) -> dict[str, Any]:
 
 
 def build_wa_text(
-    data: pd.DataFrame,
-    summary: dict[str, Any],
-    period: str,
-    outlet: str,
+    daily_summary: dict[str, Any],
+    cumulative_summary: dict[str, Any],
+    daily_number: int,
+    total_days: int,
+    daily_date,
+    first_date,
+    last_date,
     event_title: str,
-    customer: str,
-    wa_basis: str,
-    top_rupiah: pd.DataFrame,
-    matched_refunds: pd.DataFrame,
-    issues: pd.DataFrame,
-    top_qty_tie: dict[str, Any],
-    top_rupiah_tie: dict[str, Any],
+    event_location: str,
+    daily_transactions: int,
+    cumulative_transactions: int,
 ) -> str:
-    amount_key = "after" if wa_basis == "Setelah diskon" else "gross"
-    amount_label = "Setelah Diskon" if amount_key == "after" else "Total Rupiah (sebelum diskon)"
-    lines = [
-        "Semangat pagi,",
-        "Bapak Willy ysh,",
-        "Bapak Rendra ysh,",
-        "Bapak Sukoco ysh,",
-        "Bapak Sigit ysh,",
-        "",
-        f"Berikut kami sampaikan laporan penjualan {event_title or outlet} periode {period}.",
-        f"Outlet: {outlet}",
-        f"Basis nilai rupiah: {amount_label}",
-        "",
-        f"Buku: {int(summary['Buku']['qty']):,} pcs | {rupiah(summary['Buku'][amount_key])}",
-        f"Merchandise (THYNKLAB): {int(summary['Merchandise']['qty']):,} pcs | {rupiah(summary['Merchandise'][amount_key])}",
-        f"ATK/Stationery: {int(summary['ATK']['qty']):,} pcs | {rupiah(summary['ATK'][amount_key])}",
-    ]
-    if summary["Custom Amount"]["rows"]:
-        lines.append(
-            f"Custom Amount (tidak diranking): {summary['Custom Amount']['rows']} baris | "
-            f"{rupiah(summary['Custom Amount'][amount_key])}"
+    """Buat format laporan WhatsApp harian dan kumulatif IBF."""
+
+    def append_sales_block(
+        lines: list[str],
+        summary: dict[str, Any],
+        heading: str,
+        transaction_count: int,
+    ):
+        # Custom Amount digabung ke Buku Erlangga agar sesuai format rekap IBF.
+        book_total = summary['Buku']['after'] + summary['Custom Amount']['after']
+        lines.extend([
+            heading,
+            f"• Buku Erlangga : {rupiah_wa(book_total)}",
+            f"• Thynklab : {rupiah_wa(summary['Merchandise']['after'])}",
+            f"• Suma : {rupiah_wa(summary['ATK']['after'])}",
+        ])
+
+        # Jika masih ada nominal produk yang belum terklasifikasi, tampilkan agar
+        # rincian kategori tetap bisa direkonsiliasi dengan total penjualan.
+        listed_total = (
+            book_total
+            + summary['Merchandise']['after']
+            + summary['ATK']['after']
         )
-    if summary["Perlu Cek"]["rows"]:
-        lines.append(
-            f"Produk perlu pengecekan: {summary['Perlu Cek']['rows']} baris | "
-            f"{rupiah(summary['Perlu Cek'][amount_key])}"
-        )
-    lines.extend([
-        "",
-        f"Total Qty: {int(summary['Total']['qty']):,} pcs",
-        f"Total Penjualan ({amount_label}): {rupiah(summary['Total'][amount_key])}",
-        f"Total Setelah Diskon: {rupiah(summary['Total']['after'])}",
-        f"Transaksi: {summary['Total']['transactions']}",
-        f"Customer: {customer.strip() if customer.strip() else '[isi manual]'}",
-        "",
-        "Top 5 Produk berdasarkan Total Rupiah:",
-    ])
-    if top_rupiah.empty:
-        lines.append("Belum ada produk yang dapat diranking.")
-    else:
-        for _, row in top_rupiah.head(5).iterrows():
-            amount = row["Setelah Diskon"] if amount_key == "after" else row["Total Rupiah"]
+        other_total = summary['Total']['after'] - listed_total
+        if abs(other_total) >= 0.5:
             lines.append(
-                f"{int(row['No'])}. {row['Nama Produk']} | Qty {int(row['Qty'])} | {rupiah(float(amount))}"
+                f"• Lainnya (Custom Amount/produk perlu verifikasi) : {rupiah_wa(other_total)}"
             )
+
+        lines.extend([
+            "",
+            f"Total Transaksi : {transaction_count} transaksi",
+            f"Total Penjualan : *{rupiah_wa(summary['Total']['after'])}*",
+        ])
+
+    daily_label = f"{daily_number}"
+    if total_days == 1:
+        cumulative_heading = (
+            f"2. Total Penjualan Hari ke-1 ({format_date_span(first_date, last_date)})"
+        )
+    else:
+        cumulative_heading = (
+            f"2. Total Penjualan Hari ke 1-{total_days} "
+            f"({format_date_span(first_date, last_date)})"
+        )
+
+    lines = [
+        "Bapak Willyanoes ysh,",
+        "Bapak Adriansyah ysh,",
+        "Bapak Rendra Y. W ysh,",
+        "Bapak Wahyu Agung S ysh,",
+        "Bapak Sigit Purnomo ysh,",
+        "",
+        f"Izin melaporkan hasil penjualan {event_title} yang berlokasi di {event_location} sebagai berikut :",
+        "",
+    ]
+
+    append_sales_block(
+        lines,
+        daily_summary,
+        f"1. Hasil Penjualan Hari ke-{daily_label} ({format_date_id(daily_date)})",
+        daily_transactions,
+    )
+    lines.append("")
+    append_sales_block(
+        lines, cumulative_summary, cumulative_heading, cumulative_transactions
+    )
     lines.extend([
         "",
-        "Pengecekan manual:",
-        f"- Refund penuh yang dihapus berpasangan: {len(matched_refunds)} pasangan.",
-        f"- Custom Amount: {summary['Custom Amount']['rows']} baris, {rupiah(summary['Custom Amount'][amount_key])}.",
-        f"- Item/kejadian yang perlu dicek: {len(issues)} temuan.",
+        "Demikian laporan yang dapat kami sampaikan. Atas perhatian kami haturkan terima kasih.",
+        "Salam Solid Victory",
     ])
-    if top_qty_tie.get("excluded_tied", 0) > 0:
-        lines.append(f"- Seri batas Top 20 Qty: {top_qty_tie['excluded_tied']} produk lain dengan qty sama tidak masuk.")
-    else:
-        lines.append("- Seri batas Top 20 Qty: tidak ada produk lain yang tertinggal pada nilai batas.")
-    if top_rupiah_tie.get("excluded_tied", 0) > 0:
-        lines.append(f"- Seri batas Top 20 Rupiah: {top_rupiah_tie['excluded_tied']} produk lain dengan nilai sama tidak masuk.")
-    else:
-        lines.append("- Seri batas Top 20 Rupiah: tidak ada produk lain yang tertinggal pada nilai batas.")
-    lines.append("Demikian, terima kasih.")
     return "\n".join(lines)
 
 
@@ -573,8 +611,7 @@ def build_excel(
     period: str,
     outlet: str,
     event_title: str,
-    customer: str,
-    wa_basis: str,
+    event_location: str,
     wa_text: str,
     matched_refunds: pd.DataFrame,
     issues: pd.DataFrame,
@@ -596,7 +633,6 @@ def build_excel(
         cell_center_fmt = workbook.add_format({"valign": "vcenter"})
         title_fmt = workbook.add_format({"bold": True, "font_size": 14, "font_color": "#243B53"})
         label_fmt = workbook.add_format({"bold": True, "bg_color": "#EAF0F6"})
-        input_fmt = workbook.add_format({"bg_color": "#FFF2CC", "bottom": 1})
         note_fmt = workbook.add_format({"italic": True, "font_color": "#52606D", "text_wrap": True})
 
         # ---------------- Data ----------------
@@ -761,14 +797,12 @@ def build_excel(
         # ---------------- Laporan WA ----------------
         wa = workbook.add_worksheet("Laporan WA")
         writer.sheets["Laporan WA"] = wa
-        wa.write("A1", "Customer (isi manual di E1)", label_fmt)
-        wa.write("E1", customer.strip(), input_fmt)
-        wa.merge_range("A3:D3", "LAPORAN WHATSAPP", title_fmt)
-        wa.write("A5", "Outlet", label_fmt); wa.write("B5", outlet)
-        wa.write("A6", "Periode", label_fmt); wa.write("B6", period)
-        wa.write("A7", "Acara/Lokasi", label_fmt); wa.write("B7", event_title or outlet)
-        wa.write("A8", "Basis Rupiah WA", label_fmt); wa.write("B8", wa_basis)
-        wa.write("A10", "Ringkasan", title_fmt)
+        wa.merge_range("A1:D1", "LAPORAN WHATSAPP IBF", title_fmt)
+        wa.write("A3", "Outlet sumber", label_fmt); wa.write("B3", outlet)
+        wa.write("A4", "Periode kumulatif", label_fmt); wa.write("B4", period)
+        wa.write("A5", "Acara", label_fmt); wa.write("B5", event_title)
+        wa.write("A6", "Lokasi", label_fmt); wa.write("B6", event_location)
+        wa.write("A8", "Ringkasan kumulatif", title_fmt)
         labels = [
             ("Buku - Qty", summary["Buku"]["qty"]),
             ("Buku - Total Rupiah", summary["Buku"]["gross"]),
@@ -789,33 +823,16 @@ def build_excel(
             ("Refund penuh dihapus", len(matched_refunds)),
             ("Temuan perlu cek", len(issues)),
         ]
-        for i, (label, value) in enumerate(labels, start=11):
+        for i, (label, value) in enumerate(labels, start=9):
             wa.write(i - 1, 0, label, label_fmt)
             wa.write(i - 1, 1, value, money_fmt if "Rupiah" in label or "Diskon" in label else qty_fmt)
-        # Pesan WhatsApp menggunakan E1 sebagai input customer. Jika E1 diubah di Excel,
-        # teks pada A32 ikut menyesuaikan secara otomatis.
-        wa.write("A31", "Teks siap salin ke WhatsApp", title_fmt)
+        wa.write("A29", "Teks siap salin ke WhatsApp", title_fmt)
         wa_text_fmt = workbook.add_format({"text_wrap": True, "valign": "top", "border": 1})
-        message_lines = wa_text.split("\n")
-        formula_lines = []
-        customer_line_value = customer.strip()
-        for line in message_lines:
-            if line.startswith("Customer:"):
-                prefix = "Customer: "
-                formula_lines.append(
-                    '"' + _excel_escape(prefix) + '"&IF($E$1="","[isi manual]",$E$1)'
-                )
-            else:
-                formula_lines.append('"' + _excel_escape(line) + '"')
-        message_formula = "=" + '&CHAR(10)&'.join(formula_lines)
-        wa.merge_range("A32:H46", "", wa_text_fmt)
-        wa.write_formula("A32", message_formula, wa_text_fmt, wa_text)
-        wa.set_column("A:A", 34)
-        wa.set_column("B:B", 22)
-        wa.set_column("C:D", 16)
-        wa.set_column("E:E", 22)
-        wa.set_column("F:H", 14)
-        wa.set_row(31, 28)
+        wa.merge_range("A30:H48", wa_text, wa_text_fmt)
+        wa.set_column("A:A", 38)
+        wa.set_column("B:B", 30)
+        wa.set_column("C:H", 16)
+        wa.set_row(29, 250)
 
         # ---------------- Pemeriksaan ----------------
         audit_rows = []
@@ -922,17 +939,11 @@ with right:
         help="Pilih satu atau beberapa file Report Item Details dari Moka POS.",
     )
 
-col1, col2, col3 = st.columns(3)
+col1, col2 = st.columns(2)
 with col1:
-    event_title = st.text_input("Nama acara/lokasi laporan", value="Eureka Bookhouse")
+    event_title = st.text_input("Nama acara", value="Pameran IBF 2026")
 with col2:
-    customer_input = st.text_input("Jumlah customer (opsional; boleh diisi di Excel)", value="")
-with col3:
-    wa_basis = st.selectbox(
-        "Basis Rupiah untuk laporan WhatsApp",
-        ["Sebelum diskon", "Setelah diskon"],
-        index=0,
-    )
+    event_location = st.text_input("Lokasi acara", value="JICC Senayan")
 
 all_uploads = list(history_files or []) + list(current_files or [])
 if all_uploads:
@@ -961,6 +972,49 @@ if all_uploads:
             date_tag = report_date_tag(raw)
             outlet_values = sorted(set(normalize_text(raw["Outlet"])) - {""})
             outlet = ", ".join(outlet_values) if outlet_values else "-"
+
+            parsed_transaction_dates = pd.to_datetime(
+                classified["Date"], dayfirst=True, errors="coerce"
+            ).dt.date
+            available_days = sorted(d for d in parsed_transaction_dates.dropna().unique())
+
+            raw_payment_mask = normalize_text(raw["Event Type"]).str.casefold().eq("payment")
+            raw_payments = raw.loc[raw_payment_mask].copy()
+            raw_payment_dates = pd.to_datetime(
+                raw_payments["Date"], dayfirst=True, errors="coerce"
+            ).dt.date
+            if available_days:
+                selected_daily_date = st.selectbox(
+                    "Tanggal untuk bagian hasil penjualan harian",
+                    options=available_days,
+                    index=len(available_days) - 1,
+                    format_func=format_date_id,
+                    help="Default adalah tanggal terbaru. Pilih tanggal lain untuk menampilkan angka harian tanggal tersebut; bagian kedua tetap kumulatif seluruh periode.",
+                )
+                daily_number = available_days.index(selected_daily_date) + 1
+                daily_date_mask = parsed_transaction_dates.eq(selected_daily_date)
+                first_report_date = available_days[0]
+                last_report_date = available_days[-1]
+                total_report_days = len(available_days)
+                daily_transactions = int(
+                    raw_payments.loc[raw_payment_dates.eq(selected_daily_date), "Receipt Number"].nunique()
+                )
+                cumulative_transactions = int(pd.DataFrame({
+                    "Tanggal": raw_payment_dates,
+                    "No. Struk": raw_payments["Receipt Number"],
+                }).drop_duplicates().shape[0])
+            else:
+                selected_daily_date = None
+                daily_number = 1
+                daily_date_mask = pd.Series(True, index=classified.index)
+                first_report_date = None
+                last_report_date = None
+                total_report_days = 1
+                daily_transactions = int(raw_payments["Receipt Number"].nunique())
+                cumulative_transactions = int(pd.DataFrame({
+                    "Tanggal": raw_payment_dates,
+                    "No. Struk": raw_payments["Receipt Number"],
+                }).drop_duplicates().shape[0])
 
             st.subheader("Pemeriksaan file sumber")
             st.dataframe(pd.DataFrame(source_notes), use_container_width=True, hide_index=True)
@@ -1003,8 +1057,9 @@ if all_uploads:
                     top_qty, tie_qty = rank_top20(agg, "Qty")
                     top_rupiah, tie_rupiah = rank_top20(agg, "Total Rupiah")
                     summary = summarize_scope(scoped_data)
-                    total_key = "after" if wa_basis == "Setelah diskon" else "gross"
-
+                    # Jumlah transaksi mengikuti seluruh struk Payment sumber,
+                    # termasuk struk yang itemnya dihapus karena refund penuh.
+                    summary["Total"]["transactions"] = cumulative_transactions
                     m1, m2, m3, m4 = st.columns(4)
                     m1.metric("Qty total", f"{summary['Total']['qty']:,.0f}")
                     m2.metric("Total rupiah", rupiah(summary["Total"]["gross"]))
@@ -1033,10 +1088,24 @@ if all_uploads:
                         if tie_rupiah["excluded_tied"]:
                             st.info(f"Seri di batas Top 20 Rupiah: {tie_rupiah['excluded_tied']} produk lain tidak masuk.")
 
+                    if selected_daily_date is not None:
+                        daily_scoped_data = scoped_data.loc[daily_date_mask.reindex(scoped_data.index, fill_value=False)].copy()
+                    else:
+                        daily_scoped_data = scoped_data.copy()
+                    daily_summary = summarize_scope(daily_scoped_data)
+                    daily_summary["Total"]["transactions"] = daily_transactions
                     wa_text = build_wa_text(
-                        scoped_data, summary, period, outlet, event_title,
-                        customer_input, wa_basis, top_rupiah, matched_refunds, issues,
-                        tie_qty, tie_rupiah,
+                        daily_summary,
+                        summary,
+                        daily_number,
+                        total_report_days,
+                        selected_daily_date if selected_daily_date is not None else datetime.now().date(),
+                        first_report_date if first_report_date is not None else datetime.now().date(),
+                        last_report_date if last_report_date is not None else datetime.now().date(),
+                        event_title,
+                        event_location,
+                        daily_transactions,
+                        cumulative_transactions,
                     )
                     st.text_area(
                         f"Laporan WhatsApp - {scope_name}",
@@ -1047,7 +1116,7 @@ if all_uploads:
 
                     generated[scope_name] = build_excel(
                         scoped_data, top_qty, top_rupiah, summary, period, outlet,
-                        event_title, customer_input, wa_basis, wa_text,
+                        event_title, event_location, wa_text,
                         matched_refunds, issues,
                         int(scoped_data["Items"].astype(str).str.strip().str.casefold().eq("custom amount").sum()),
                         tie_qty, tie_rupiah,
