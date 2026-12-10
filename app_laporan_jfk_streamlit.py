@@ -1,322 +1,1093 @@
-import streamlit as st
-import pandas as pd
-import math
+from __future__ import annotations
+
+import io
+import re
+from collections import Counter
 from datetime import datetime
+from typing import Any
 
-st.set_page_config(
-    page_title="Laporan JFK",
-    layout="wide"
-)
+import pandas as pd
+import streamlit as st
 
-# =====================================================
-# CONFIG
-# =====================================================
+# ============================================================
+# KONFIGURASI
+# ============================================================
 
-MASTER_FILE = "master_sku.csv"
-BUNDLING_FILE = "bundling.xlsx"
+APP_TITLE = "Olah Data Top 20 Produk Terlaris (Moka POS)"
 
-SPECIAL_BUNDLES = [
-    "BUNDLING TAS 150K",
-    "BUNDLING TAS ANAK 250K",
-    "BUNDLING TAS REMAJA 250K"
+MOKA_COLUMNS = [
+    "Outlet", "Receipt Number", "Date", "Time", "Category", "Brand",
+    "Items", "Variant", "SKU", "Quantity", "Modifier Applied",
+    "Discount Applied", "Gross Sales", "Discounts", "Refunds",
+    "Net Sales", "Gratuity", "Tax", "Sales Type", "Collected By",
+    "Served By", "Customer", "Payment Method", "Event Type",
+    "Reason of Refund",
 ]
 
-# =====================================================
-# HELPERS
-# =====================================================
+NUMERIC_COLUMNS = [
+    "Quantity", "Gross Sales", "Discounts", "Refunds", "Net Sales",
+    "Gratuity", "Tax", "Customer",
+]
 
-def rupiah(x):
-    return f"Rp. {int(round(x)):,.0f}".replace(",", ".")
+CANCEL_EVENT_TYPES = {
+    "cancel", "cancelled", "canceled", "void", "voided", "cancel/void",
+}
 
-def safe_numeric(series):
-    return pd.to_numeric(series, errors="coerce").fillna(0)
+KNOWN_BRANDS = {
+    "ERLANGGA MAHAMERU",
+    "SUMA ALPHA INDONESIA",
+}
 
-# =====================================================
-# LOAD MASTER
-# =====================================================
+# ============================================================
+# UTILITAS
+# ============================================================
 
-@st.cache_data
-def load_master():
-    df = pd.read_csv(MASTER_FILE)
-    df["SKU"] = df["SKU"].astype(str).str.strip()
-    return df
 
-@st.cache_data
-def load_bundle():
-    return pd.read_excel(BUNDLING_FILE)
+def as_number(value: Any) -> float:
+    """Konversi angka Moka menjadi float dengan aman."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return 0.0
+    text = str(value).strip()
+    if not text:
+        return 0.0
+    # Format ekspor Moka pada contoh menggunakan titik desimal.
+    text = text.replace("Rp", "").replace(" ", "")
+    try:
+        return float(text)
+    except ValueError:
+        # Cadangan untuk angka format Indonesia, mis. 1.234,56.
+        text = text.replace(".", "").replace(",", ".")
+        try:
+            return float(text)
+        except ValueError:
+            return 0.0
 
-# =====================================================
-# APP
-# =====================================================
 
-st.title("📚 Generator Laporan JFK")
+def rupiah(value: float) -> str:
+    return f"Rp{value:,.0f}".replace(",", ".")
 
-trx_file = st.file_uploader(
-    "Upload CSV Transaksi",
-    type=["csv"]
-)
 
-if trx_file:
+def normalize_text(series: pd.Series) -> pd.Series:
+    return series.fillna("").astype(str).str.strip()
 
-    master = load_master()
-    bundle_master = load_bundle()
 
-    trx = pd.read_csv(trx_file)
-    
-    if "SKU" in trx.columns:
-        trx["SKU"] = trx["SKU"].astype(str).str.strip()
+def format_date_range(raw: pd.DataFrame) -> str:
+    if raw.empty or "Date" not in raw.columns:
+        return "-"
+    parsed = pd.to_datetime(raw["Date"], dayfirst=True, errors="coerce")
+    parsed = parsed.dropna()
+    if parsed.empty:
+        return "-"
+    start = parsed.min().strftime("%d-%m-%Y")
+    end = parsed.max().strftime("%d-%m-%Y")
+    return start if start == end else f"{start} s.d. {end}"
 
-    # 1. Hitung TOTAL dasar (Net Sales + Tax) per baris item
-    trx["TOTAL_NET"] = safe_numeric(trx["Net Sales"]) + safe_numeric(trx["Tax"])
-    
-    # ==========================================
-    # VOUCHER MASUK KE OMZET BRAND
-    # ==========================================
 
-    trx["Voucher_Allocated"] = 0.0
+def report_date_tag(raw: pd.DataFrame) -> str:
+    if raw.empty or "Date" not in raw.columns:
+        return datetime.now().strftime("%d-%m-%Y")
+    parsed = pd.to_datetime(raw["Date"], dayfirst=True, errors="coerce").dropna()
+    if parsed.empty:
+        return datetime.now().strftime("%d-%m-%Y")
+    return parsed.max().strftime("%d-%m-%Y")
 
-    for receipt, grp in trx.groupby("Receipt Number"):
 
-        voucher_receipt = 0
-
-        discount_text = " ".join(
-            grp["Discount Applied"]
-            .fillna("")
-            .astype(str)
-            .tolist()
-        )
-
-        if "Voucher ERL 100K".lower() in discount_text.lower():
-            voucher_receipt += 100000
-
-        if "Voucher KOL 500K JAKFAIR 2026".lower() in discount_text.lower():
-            voucher_receipt += 500000
-
-        custom_rows = grp[
-            grp["Discount Applied"]
-            .astype(str)
-            .str.contains(
-                "DISKON CUSTOM",
-                case=False,
-                na=False
+def read_moka_file(uploaded_file) -> pd.DataFrame:
+    """Baca satu CSV Moka, mempertahankan SKU sebagai teks."""
+    payload = uploaded_file.getvalue()
+    last_error = None
+    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
+        try:
+            frame = pd.read_csv(
+                io.BytesIO(payload),
+                dtype=str,
+                keep_default_na=False,
+                encoding=encoding,
             )
+            frame.columns = [str(c).strip() for c in frame.columns]
+            missing = [c for c in MOKA_COLUMNS if c not in frame.columns]
+            if missing:
+                raise ValueError(
+                    "Kolom wajib tidak ditemukan: " + ", ".join(missing)
+                )
+            return frame[MOKA_COLUMNS].copy()
+        except UnicodeDecodeError as exc:
+            last_error = exc
+        except pd.errors.ParserError as exc:
+            last_error = exc
+            break
+    raise ValueError(f"CSV tidak dapat dibaca: {last_error}")
+
+
+def _row_signature(row: pd.Series) -> tuple[str, ...]:
+    return tuple("" if pd.isna(v) else str(v).strip() for v in row.tolist())
+
+
+def combine_reports(uploaded_files: list) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    """Gabungkan beberapa laporan; hapus overlap antarfile tanpa menghapus
+    baris kembar yang memang ada di dalam file sumber yang sama.
+    """
+    all_frames: list[pd.DataFrame] = []
+    source_notes: list[dict[str, Any]] = []
+    seen_counts: Counter = Counter()
+
+    for file_no, uploaded in enumerate(uploaded_files, start=1):
+        frame = read_moka_file(uploaded)
+        signatures = [_row_signature(row) for _, row in frame.iterrows()]
+        file_counts = Counter(signatures)
+        # Dedup hanya terhadap jumlah baris identik yang sudah ada di file sebelumnya.
+        to_drop: Counter = Counter()
+        for sig, count in file_counts.items():
+            to_drop[sig] = min(count, seen_counts[sig])
+        remaining_drop = to_drop.copy()
+        keep_mask = []
+        for sig in signatures:
+            if remaining_drop[sig] > 0:
+                keep_mask.append(False)
+                remaining_drop[sig] -= 1
+            else:
+                keep_mask.append(True)
+        kept = frame.loc[keep_mask].copy()
+        all_frames.append(kept)
+        seen_counts.update(file_counts)
+        source_notes.append({
+            "File": uploaded.name,
+            "Baris sumber": len(frame),
+            "Baris overlap diabaikan": int((~pd.Series(keep_mask)).sum()),
+            "Baris ditambahkan": len(kept),
+        })
+
+    if not all_frames:
+        return pd.DataFrame(columns=MOKA_COLUMNS), source_notes
+    combined = pd.concat(all_frames, ignore_index=True)
+    return combined, source_notes
+
+
+# ============================================================
+# PEMBERSIHAN REFUND DAN TIPE TRANSAKSI
+# ============================================================
+
+
+def parse_refund_reference(item_name: str) -> str | None:
+    match = re.search(r"Full Refund for:\s*(.*?)\s+-\s+", item_name or "", re.IGNORECASE)
+    return match.group(1).strip() if match else None
+
+
+def clean_transactions(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Hapus refund penuh bersama baris penjualan pasangan. Refund parsial,
+    refund tanpa pasangan, dan event type tak dikenal masuk ke Pemeriksaan.
+    """
+    work = raw.copy().reset_index(drop=True)
+    for col in NUMERIC_COLUMNS:
+        work[col] = pd.to_numeric(work[col], errors="coerce").fillna(0.0)
+    for col in MOKA_COLUMNS:
+        if col not in NUMERIC_COLUMNS:
+            work[col] = normalize_text(work[col])
+
+    event = work["Event Type"].str.casefold().str.strip()
+    payment_indices = set(work.index[event.eq("payment")].tolist())
+    refund_indices = work.index[event.eq("refund")].tolist()
+    remove_indices: set[int] = set()
+    matched_audit: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
+
+    for refund_idx in refund_indices:
+        refund = work.loc[refund_idx]
+        item_text = str(refund["Items"])
+        receipt_ref = parse_refund_reference(item_text)
+        sku = str(refund["SKU"]).strip()
+        refund_qty = abs(float(refund["Quantity"]))
+        refund_value = abs(float(refund["Net Sales"]) + float(refund["Tax"]))
+
+        if re.search(r"Partial Refund for:", item_text, re.IGNORECASE):
+            issues.append({
+                "Jenis": "Refund parsial perlu cek",
+                "Tanggal": refund["Date"],
+                "No. Struk": refund["Receipt Number"],
+                "SKU": sku,
+                "Barang": item_text,
+                "Keterangan": "Refund parsial tidak dihapus otomatis. Penjualan asal tetap dihitung sampai diverifikasi.",
+            })
+            continue
+
+        if not receipt_ref:
+            issues.append({
+                "Jenis": "Refund tanpa referensi Full Refund",
+                "Tanggal": refund["Date"],
+                "No. Struk": refund["Receipt Number"],
+                "SKU": sku,
+                "Barang": item_text,
+                "Keterangan": "Tidak menemukan pola 'Full Refund for: <struk> - ...'. Refund tidak dihitung; cek manual.",
+            })
+            continue
+
+        candidates = work.loc[
+            work.index.isin(payment_indices - remove_indices)
+            & work["Receipt Number"].astype(str).eq(receipt_ref)
+            & work["SKU"].astype(str).str.strip().eq(sku)
+        ].copy()
+
+        if candidates.empty:
+            issues.append({
+                "Jenis": "Refund tanpa pasangan",
+                "Tanggal": refund["Date"],
+                "No. Struk": receipt_ref,
+                "SKU": sku,
+                "Barang": item_text,
+                "Keterangan": "Penjualan Payment dengan nomor struk dan SKU yang sama tidak ditemukan.",
+            })
+            continue
+
+        candidates["_nilai_pembayaran"] = candidates["Net Sales"] + candidates["Tax"]
+        candidates["_qty_abs"] = candidates["Quantity"].abs()
+        exact = candidates[
+            (candidates["_nilai_pembayaran"].sub(refund_value).abs() <= 0.02)
+            & (candidates["_qty_abs"].sub(refund_qty).abs() <= 0.000001)
         ]
 
-        if len(custom_rows) > 0:
-
-            custom_discount = abs(
-                safe_numeric(
-                    custom_rows["Discounts"]
-                ).sum()
+        if len(exact) == 1:
+            sale_idx = int(exact.index[0])
+            remove_indices.add(refund_idx)
+            remove_indices.add(sale_idx)
+            sale = work.loc[sale_idx]
+            matched_audit.append({
+                "Tanggal refund": refund["Date"],
+                "No. Struk": receipt_ref,
+                "SKU": sku,
+                "Nama barang": sale["Items"],
+                "Qty penjualan": sale["Quantity"],
+                "Qty refund": refund["Quantity"],
+                "Nilai penjualan + pajak": float(sale["Net Sales"] + sale["Tax"]),
+                "Nilai refund + pajak": -refund_value,
+                "Status": "Refund penuh dan penjualan asal dihapus",
+            })
+        else:
+            detail = (
+                "Ditemukan beberapa baris penjualan yang cocok; pasangan tidak dipilih otomatis."
+                if len(exact) > 1
+                else "Struk dan SKU ditemukan, tetapi nilai/qty refund tidak sama dengan penjualan. Kemungkinan refund sebagian atau perlu pemeriksaan."
             )
-
-            custom_voucher = (
-                round(custom_discount / 100000)
-                * 100000
-            )
-
-            voucher_receipt += custom_voucher
-
-        if voucher_receipt > 0:
-
-            total_sales = (
-                safe_numeric(grp["Net Sales"]) +
-                safe_numeric(grp["Tax"])
-            ).sum()
-
-            if total_sales > 0:
-
-                proporsi = (
-                    (
-                        safe_numeric(grp["Net Sales"]) +
-                        safe_numeric(grp["Tax"])
-                    )
-                    / total_sales
-                )
-
-                trx.loc[
-                    grp.index,
-                    "Voucher_Allocated"
-                ] = proporsi * voucher_receipt
-
-    trx["TOTAL"] = (
-        trx["TOTAL_NET"] +
-        trx["Voucher_Allocated"]
-    )
-
-    # ==========================================
-    # PAYMENT
-    # ==========================================
-
-    payment = trx["Payment Method"].astype(str).str.lower()
-
-    cash = trx.loc[payment == "cash", "TOTAL_NET"].sum()
-    card = trx.loc[payment != "cash", "TOTAL_NET"].sum()
-
-    # ==========================================
-    # VOUCHER SUMMARY
-    # ==========================================
-    
-    voucher_total = trx["Voucher_Allocated"].sum()
-
-    # ==========================================
-    # MERGE MASTER
-    # ==========================================
-
-    trx = trx.merge(
-        master[["SKU", "Brand Name", "Category", "Basic - Price"]],
-        on="SKU",
-        how="left",
-        suffixes=("", "_MASTER")
-    )
-
-    # ==========================================
-    # CATEGORY SPLITTING
-    # ==========================================
-
-    item_names = trx["Items"].astype(str).str.lower()
-    
-    brand_trx = trx["Brand"].astype(str).str.lower() if "Brand" in trx.columns else pd.Series("", index=trx.index)
-    brand_master = trx["Brand Name"].astype(str).str.lower() if "Brand Name" in trx.columns else pd.Series("", index=trx.index)
-    
-    category_masters = trx["Category_MASTER"].astype(str).str.lower()
-
-    merchandise = trx[category_masters.str.contains("merchandise", na=False)]
-    suma = trx[brand_trx.str.contains("suma", na=False) | brand_master.str.contains("suma", na=False)]
-    erlass = trx[brand_trx.str.contains("erlass", na=False) | brand_master.str.contains("erlass", na=False)]
-
-    is_2madison = (
-        brand_trx.str.contains("madison", na=False) | 
-        brand_master.str.contains("madison", na=False) | 
-        item_names.str.contains("madison", na=False)
-    )
-    twomadison = trx[is_2madison]
-
-    excluded_idx = merchandise.index.union(suma.index).union(erlass.index).union(twomadison.index)
-    erlangga = trx.drop(excluded_idx, errors="ignore")
-
-    # ==========================================
-    # SUMMARY FUNCTION
-    # ==========================================
-
-    def get_summary(df):
-        qty = safe_numeric(df["Quantity"]).sum()
-        total = safe_numeric(df["TOTAL"]).sum()
-        return qty, total
-
-    qty_erlangga, total_erlangga = get_summary(erlangga)
-    qty_suma, total_suma = get_summary(suma)
-    qty_merch, total_merch = get_summary(merchandise)
-    qty_erlass, total_erlass = get_summary(erlass)
-    qty_2madison, total_2madison = get_summary(twomadison)
-
-    # ==========================================
-    # SPECIAL BUNDLE REPORT
-    # ==========================================
-
-    bundle_report = []
-
-    for bundle_name in SPECIAL_BUNDLES:
-        b = trx[trx["Items"].astype(str).str.upper() == bundle_name.upper()]
-        if len(b) > 0:
-            qty = safe_numeric(b["Quantity"]).sum()
-            total = safe_numeric(b["TOTAL"]).sum()
-            bundle_report.append({
-                "name": bundle_name,
-                "qty": qty,
-                "total": total
+            issues.append({
+                "Jenis": "Refund tidak cocok / kemungkinan sebagian",
+                "Tanggal": refund["Date"],
+                "No. Struk": receipt_ref,
+                "SKU": sku,
+                "Barang": item_text,
+                "Keterangan": detail,
             })
 
-    # ==========================================
-    # TRANSAKSI
-    # ==========================================
+    # Event type di luar Payment, Refund, Cancel/Void harus diperiksa.
+    known = {"payment", "refund"} | CANCEL_EVENT_TYPES
+    for idx in work.index[~event.isin(known)]:
+        row = work.loc[idx]
+        issues.append({
+            "Jenis": "Event Type tidak dikenal",
+            "Tanggal": row["Date"],
+            "No. Struk": row["Receipt Number"],
+            "SKU": row["SKU"],
+            "Barang": row["Items"],
+            "Keterangan": f"Event Type '{row['Event Type']}' tidak dihitung. Mohon verifikasi.",
+        })
 
-    transaksi = trx["Receipt Number"].nunique()
-    customer = math.ceil(transaksi * 1.2)
+    # Hanya baris Payment yang valid dihitung. Refund, Cancel/Void dan event lain tidak masuk.
+    keep_payment = event.eq("payment") & ~work.index.isin(remove_indices)
+    cleaned = work.loc[keep_payment].copy().reset_index(drop=True)
+    # Audit pasangan refund menampilkan kedua baris yang dibuang, sedangkan refund tetap tersedia
+    # pada Riwayat Kumulatif agar dapat diaudit kembali.
+    matched_df = pd.DataFrame(matched_audit)
+    issues_df = pd.DataFrame(issues)
+    return cleaned, matched_df, issues_df
 
-    # ==========================================
-    # DATE FORMATTING (FIXED FOR DD-MM-YYYY)
-    # ==========================================
 
-    try:
-        # Menggunakan dayfirst=True agar mendahulukan Hari, baru Bulan (Sesuai format Moka POS Indonesia)
-        tgl = pd.to_datetime(trx["Date"].iloc[0], dayfirst=True, errors="coerce")
-            
-        hari_indo = {
-            "Monday": "Senin", "Tuesday": "Selasa", "Wednesday": "Rabu", 
-            "Thursday": "Kamis", "Friday": "Jumat", "Saturday": "Sabtu", "Sunday": "Minggu"
-        }
-        bulan_indo = {
-            1: "Januari", 2: "Februari", 3: "Maret", 4: "April", 5: "Mei", 6: "Juni",
-            7: "Juli", 8: "Agustus", 9: "September", 10: "Oktober", 11: "November", 12: "Desember"
-        }
-        
-        nama_hari = hari_indo.get(tgl.strftime("%A"), "")
-        nama_bulan = bulan_indo.get(tgl.month, "")
-        
-        tanggal_text = f"{nama_hari} {tgl.day} {nama_bulan} {tgl.year}"
-    except:
-        tanggal_text = "-"
+# ============================================================
+# KLASIFIKASI PRODUK DAN PENGELOMPOKAN SKU
+# ============================================================
 
-    # ==========================================
-    # TOTAL PENJUALAN
-    # ==========================================
 
-    total_penjualan = total_erlangga + total_suma + total_merch + total_erlass + total_2madison
+def classify_products(cleaned: pd.DataFrame) -> pd.DataFrame:
+    df = cleaned.copy()
+    for col in ("Category", "Brand", "Items", "SKU"):
+        df[col] = normalize_text(df[col])
 
-    # ==========================================
-    # OUTPUT WA
-    # ==========================================
-
-    laporan = f"""Semangat pagi
-Bapak Willy ysh,
-Bapak Adriansyah ysh,
-Bapak Sigit ysh,
-
-Berikut kami sampaikan closing Pameran Jakarta Fair Kemayoran hari {tanggal_text} dengan total penjualan sebagai berikut:
-
-Cash : {rupiah(cash)}
-Card : {rupiah(card)}
-Voucher (sudah masuk omzet brand) : {rupiah(voucher_total)}
-
-Qty Buku Erlangga : {int(qty_erlangga)} exp
-Total : {rupiah(total_erlangga)}
-
-Qty Suma : {int(qty_suma)} pcs
-Total : {rupiah(total_suma)}
-
-Qty Merchandise Erlangga : {int(qty_merch)} pcs
-Total : {rupiah(total_merch)}
-
-Qty Erlass : {int(qty_erlass)} pcs
-Total : {rupiah(total_erlass)}
-
-Qty 2MADISON : {int(qty_2madison)} pcs
-Total : {rupiah(total_2madison)}
-"""
-
-    if len(bundle_report) > 0:
-        laporan += "\nPenjualan Bundling:\n"
-        for item in bundle_report:
-            laporan += f"""
-{item['name']}
-Qty : {int(item['qty'])} Paket
-Total : {rupiah(item['total'])}
-"""
-
-    laporan += f"""
-Total penjualan Erlangga, Suma, Merchandise, Erlass, 2MADISON :
-{rupiah(total_penjualan)}
-
-Transaksi : {transaksi}
-Customer : {customer}
-
-Demikian
-Terima kasih
-"""
-
-    st.text_area(
-        "Hasil Siap Copy WhatsApp",
-        laporan,
-        height=600
+    category_u = df["Category"].str.upper()
+    brand_u = df["Brand"].str.upper()
+    item_u = df["Items"].str.upper()
+    custom = item_u.str.strip().eq("CUSTOM AMOUNT")
+    stationery = (
+        brand_u.str.contains("SUMA ALPHA INDONESIA", na=False)
+        | category_u.str.contains(r"STATIONARY|STATIONERY", regex=True, na=False)
+        | item_u.str.startswith(("ATK-", "AM-", "BTK-", "BTB-"), na=False)
     )
+    merchandise = category_u.str.contains("1702 MERCHANDISE", na=False)
+    learning_tools = (
+        item_u.str.contains(r"KARTU BELAJAR|\bAPE\b", regex=True, na=False)
+        | category_u.str.contains(r"\bAPE\b", regex=True, na=False)
+    )
+    book = category_u.str.contains("BUKU", na=False) | learning_tools
+    known_book_brand = brand_u.eq("ERLANGGA MAHAMERU") & ~custom
+
+    product_type = pd.Series("Perlu Cek", index=df.index, dtype="object")
+    product_type.loc[book | known_book_brand] = "Buku"
+    product_type.loc[merchandise] = "Merchandise"
+    product_type.loc[stationery] = "ATK"
+    product_type.loc[custom] = "Custom Amount"
+    df["Tipe Produk"] = product_type
+
+    # Merchandise kategori 1702 dilaporkan dengan brand THYNKLAB.
+    df["Brand Laporan"] = df["Brand"].replace({"": "Tidak Diketahui"})
+    df.loc[merchandise, "Brand Laporan"] = "THYNKLAB"
+    df.loc[custom, "Brand Laporan"] = "Custom Amount"
+
+    # Aturan nama produk berdasarkan SKU.
+    sku_is_311 = df["SKU"].str.startswith("311-", na=False)
+    df["Nama Produk"] = df["Items"].astype(str).str.strip()
+    df.loc[~sku_is_311 & df["SKU"].ne(""), "Nama Produk"] = (
+        "TB | " + df.loc[~sku_is_311 & df["SKU"].ne(""), "Items"].astype(str).str.strip()
+    )
+
+    # Tandai produk/brand yang tidak dikenali, tetapi jangan membuangnya dari kedua file.
+    # Unbranded pada Custom Amount dikecualikan; produk lain dengan brand kosong/
+    # Unbranded tetap dimasukkan ke daftar pemeriksaan.
+    brand_check = ~brand_u.isin(KNOWN_BRANDS) & ~custom & ~merchandise
+    category_unknown = category_u.eq("") | category_u.eq("UNCATEGORIZED")
+    missing_sku = df["SKU"].eq("") & ~custom
+    df["Perlu Dicek"] = brand_check | (category_unknown & ~custom) | missing_sku | product_type.eq("Perlu Cek")
+    df["Alasan Cek"] = ""
+    df.loc[brand_check, "Alasan Cek"] = "Brand baru/tidak dikenal"
+    df.loc[category_unknown & ~custom, "Alasan Cek"] = "Kategori kosong/Uncategorized"
+    df.loc[missing_sku, "Alasan Cek"] = "SKU kosong"
+    df.loc[product_type.eq("Perlu Cek"), "Alasan Cek"] = "Kategori/jenis produk perlu verifikasi"
+    return df
+
+
+def aggregate_sku(data: pd.DataFrame) -> pd.DataFrame:
+    """Agregasi SKU dengan total rupiah sebelum diskon dan setelah diskon."""
+    eligible = data[
+        data["SKU"].astype(str).str.strip().ne("")
+        & ~data["Items"].astype(str).str.strip().str.casefold().eq("custom amount")
+    ].copy()
+    if eligible.empty:
+        return pd.DataFrame(columns=[
+            "SKU", "Nama Produk", "Kategori", "Tipe Produk", "Qty",
+            "Harga Satuan Rata-rata", "Total Rupiah", "Setelah Diskon",
+        ])
+
+    rows = []
+    for sku, group in eligible.groupby("SKU", sort=False, dropna=False):
+        names = group["Nama Produk"].replace("", pd.NA).dropna()
+        categories = group["Category"].replace("", pd.NA).dropna()
+        product_types = group["Tipe Produk"].replace("", pd.NA).dropna()
+        brand_names = group["Brand Laporan"].replace("", pd.NA).dropna()
+        name = names.mode().iloc[0] if not names.empty else "(Nama tidak tersedia)"
+        category = categories.mode().iloc[0] if not categories.empty else "-"
+        product_type = product_types.mode().iloc[0] if not product_types.empty else "Perlu Cek"
+        qty = float(group["Quantity"].sum())
+        gross_tax = float((group["Gross Sales"] + group["Tax"]).sum())
+        after_discount = float((group["Net Sales"] + group["Tax"]).sum())
+        rows.append({
+            "SKU": str(sku),
+            "Nama Produk": name,
+            "Kategori": category,
+            "Tipe Produk": product_type,
+            "Qty": qty,
+            "Harga Satuan Rata-rata": gross_tax / qty if qty else 0.0,
+            "Total Rupiah": gross_tax,
+            "Setelah Diskon": after_discount,
+        })
+    return pd.DataFrame(rows)
+
+
+def rank_top20(aggregated: pd.DataFrame, metric: str) -> tuple[pd.DataFrame, dict[str, Any]]:
+    if aggregated.empty:
+        return aggregated.copy(), {"boundary_value": None, "excluded_tied": 0, "tied_total": 0}
+    if metric == "Qty":
+        ordered = aggregated.sort_values(
+            ["Qty", "Total Rupiah", "Nama Produk"],
+            ascending=[False, False, True],
+            kind="mergesort",
+        )
+    else:
+        ordered = aggregated.sort_values(
+            ["Total Rupiah", "Qty", "Nama Produk"],
+            ascending=[False, False, True],
+            kind="mergesort",
+        )
+    top = ordered.head(20).copy().reset_index(drop=True)
+    tie = {"boundary_value": None, "excluded_tied": 0, "tied_total": 0}
+    if len(ordered) >= 20:
+        boundary_value = float(top.iloc[19][metric])
+        at_boundary = ordered[ordered[metric].sub(boundary_value).abs() < 0.000001]
+        included_skus = set(top["SKU"].astype(str))
+        excluded = at_boundary[~at_boundary["SKU"].astype(str).isin(included_skus)]
+        tie = {
+            "boundary_value": boundary_value,
+            "excluded_tied": int(len(excluded)),
+            "tied_total": int(len(at_boundary)),
+        }
+    top.insert(0, "No", range(1, len(top) + 1))
+    return top, tie
+
+
+# ============================================================
+# RINGKASAN
+# ============================================================
+
+
+def summarize_scope(data: pd.DataFrame) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    for product_type in ["Buku", "Merchandise", "ATK", "Custom Amount", "Perlu Cek"]:
+        subset = data[data["Tipe Produk"].eq(product_type)]
+        summary[product_type] = {
+            "rows": int(len(subset)),
+            "qty": float(subset["Quantity"].sum()),
+            "gross": float((subset["Gross Sales"] + subset["Tax"]).sum()),
+            "after": float((subset["Net Sales"] + subset["Tax"]).sum()),
+        }
+    summary["Total"] = {
+        "rows": int(len(data)),
+        "qty": float(data["Quantity"].sum()),
+        "gross": float((data["Gross Sales"] + data["Tax"]).sum()),
+        "after": float((data["Net Sales"] + data["Tax"]).sum()),
+        "transactions": int(data["Receipt Number"].nunique()),
+    }
+    return summary
+
+
+def build_wa_text(
+    data: pd.DataFrame,
+    summary: dict[str, Any],
+    period: str,
+    outlet: str,
+    event_title: str,
+    customer: str,
+    wa_basis: str,
+    top_rupiah: pd.DataFrame,
+    matched_refunds: pd.DataFrame,
+    issues: pd.DataFrame,
+    top_qty_tie: dict[str, Any],
+    top_rupiah_tie: dict[str, Any],
+) -> str:
+    amount_key = "after" if wa_basis == "Setelah diskon" else "gross"
+    amount_label = "Setelah Diskon" if amount_key == "after" else "Total Rupiah (sebelum diskon)"
+    lines = [
+        "Semangat pagi,",
+        "Bapak Willy ysh,",
+        "Bapak Rendra ysh,",
+        "Bapak Sukoco ysh,",
+        "Bapak Sigit ysh,",
+        "",
+        f"Berikut kami sampaikan laporan penjualan {event_title or outlet} periode {period}.",
+        f"Outlet: {outlet}",
+        f"Basis nilai rupiah: {amount_label}",
+        "",
+        f"Buku: {int(summary['Buku']['qty']):,} pcs | {rupiah(summary['Buku'][amount_key])}",
+        f"Merchandise (THYNKLAB): {int(summary['Merchandise']['qty']):,} pcs | {rupiah(summary['Merchandise'][amount_key])}",
+        f"ATK/Stationery: {int(summary['ATK']['qty']):,} pcs | {rupiah(summary['ATK'][amount_key])}",
+    ]
+    if summary["Custom Amount"]["rows"]:
+        lines.append(
+            f"Custom Amount (tidak diranking): {summary['Custom Amount']['rows']} baris | "
+            f"{rupiah(summary['Custom Amount'][amount_key])}"
+        )
+    if summary["Perlu Cek"]["rows"]:
+        lines.append(
+            f"Produk perlu pengecekan: {summary['Perlu Cek']['rows']} baris | "
+            f"{rupiah(summary['Perlu Cek'][amount_key])}"
+        )
+    lines.extend([
+        "",
+        f"Total Qty: {int(summary['Total']['qty']):,} pcs",
+        f"Total Penjualan ({amount_label}): {rupiah(summary['Total'][amount_key])}",
+        f"Total Setelah Diskon: {rupiah(summary['Total']['after'])}",
+        f"Transaksi: {summary['Total']['transactions']}",
+        f"Customer: {customer.strip() if customer.strip() else '[isi manual]'}",
+        "",
+        "Top 5 Produk berdasarkan Total Rupiah:",
+    ])
+    if top_rupiah.empty:
+        lines.append("Belum ada produk yang dapat diranking.")
+    else:
+        for _, row in top_rupiah.head(5).iterrows():
+            amount = row["Setelah Diskon"] if amount_key == "after" else row["Total Rupiah"]
+            lines.append(
+                f"{int(row['No'])}. {row['Nama Produk']} | Qty {int(row['Qty'])} | {rupiah(float(amount))}"
+            )
+    lines.extend([
+        "",
+        "Pengecekan manual:",
+        f"- Refund penuh yang dihapus berpasangan: {len(matched_refunds)} pasangan.",
+        f"- Custom Amount: {summary['Custom Amount']['rows']} baris, {rupiah(summary['Custom Amount'][amount_key])}.",
+        f"- Item/kejadian yang perlu dicek: {len(issues)} temuan.",
+    ])
+    if top_qty_tie.get("excluded_tied", 0) > 0:
+        lines.append(f"- Seri batas Top 20 Qty: {top_qty_tie['excluded_tied']} produk lain dengan qty sama tidak masuk.")
+    else:
+        lines.append("- Seri batas Top 20 Qty: tidak ada produk lain yang tertinggal pada nilai batas.")
+    if top_rupiah_tie.get("excluded_tied", 0) > 0:
+        lines.append(f"- Seri batas Top 20 Rupiah: {top_rupiah_tie['excluded_tied']} produk lain dengan nilai sama tidak masuk.")
+    else:
+        lines.append("- Seri batas Top 20 Rupiah: tidak ada produk lain yang tertinggal pada nilai batas.")
+    lines.append("Demikian, terima kasih.")
+    return "\n".join(lines)
+
+
+# ============================================================
+# EXCEL OUTPUT
+# ============================================================
+
+
+def _write_dataframe_with_style(writer, frame: pd.DataFrame, sheet_name: str, money_cols=None):
+    frame.to_excel(writer, sheet_name=sheet_name, index=False)
+    workbook = writer.book
+    ws = writer.sheets[sheet_name]
+    header_fmt = workbook.add_format({
+        "bold": True, "font_color": "white", "bg_color": "#243B53",
+        "border": 1, "align": "center", "valign": "vcenter", "text_wrap": True,
+    })
+    for col_num, col_name in enumerate(frame.columns):
+        ws.write(0, col_num, col_name, header_fmt)
+    ws.freeze_panes(1, 0)
+    ws.autofilter(0, 0, max(len(frame), 1), max(len(frame.columns) - 1, 0))
+    ws.set_row(0, 30)
+    for col_num, col_name in enumerate(frame.columns):
+        if col_name in (money_cols or []):
+            ws.set_column(col_num, col_num, 19, workbook.add_format({"num_format": '"Rp" #,##0.00;[Red]("Rp" #,##0.00)'}))
+        elif col_name in ("Nama Produk", "Items", "Barang", "Keterangan", "Category", "Kategori"):
+            ws.set_column(col_num, col_num, 34)
+        elif col_name in ("SKU", "Receipt Number", "No. Struk"):
+            ws.set_column(col_num, col_num, 20)
+        else:
+            ws.set_column(col_num, col_num, 15)
+    return ws
+
+
+def _excel_escape(value: str) -> str:
+    return str(value).replace('"', '""')
+
+
+def build_excel(
+    data: pd.DataFrame,
+    top_qty: pd.DataFrame,
+    top_rupiah: pd.DataFrame,
+    summary: dict[str, Any],
+    period: str,
+    outlet: str,
+    event_title: str,
+    customer: str,
+    wa_basis: str,
+    wa_text: str,
+    matched_refunds: pd.DataFrame,
+    issues: pd.DataFrame,
+    custom_rows_count: int,
+    top_qty_tie: dict[str, Any],
+    top_rupiah_tie: dict[str, Any],
+) -> bytes:
+    output = io.BytesIO()
+    export_data = data.copy()
+    export_data["Total Rupiah"] = export_data["Gross Sales"] + export_data["Tax"]
+    export_data["Setelah Diskon"] = export_data["Net Sales"] + export_data["Tax"]
+
+    # Data transaksi pada Excel adalah Payment yang sudah dibersihkan.
+    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+        workbook = writer.book
+        money_fmt = workbook.add_format({"num_format": '"Rp" #,##0.00;[Red]("Rp" #,##0.00)'})
+        total_fmt = workbook.add_format({"bold": True, "top": 1, "num_format": '"Rp" #,##0.00;[Red]("Rp" #,##0.00)'})
+        qty_fmt = workbook.add_format({"num_format": "#,##0"})
+        cell_center_fmt = workbook.add_format({"valign": "vcenter"})
+        title_fmt = workbook.add_format({"bold": True, "font_size": 14, "font_color": "#243B53"})
+        label_fmt = workbook.add_format({"bold": True, "bg_color": "#EAF0F6"})
+        input_fmt = workbook.add_format({"bg_color": "#FFF2CC", "bottom": 1})
+        note_fmt = workbook.add_format({"italic": True, "font_color": "#52606D", "text_wrap": True})
+
+        # ---------------- Data ----------------
+        data_sheet = _write_dataframe_with_style(
+            writer, export_data, "Data", ["Gross Sales", "Discounts", "Refunds", "Net Sales", "Gratuity", "Tax", "Total Rupiah", "Setelah Diskon"]
+        )
+        n_data = len(export_data)
+        data_last = max(n_data + 1, 2)
+        col_idx = {name: idx for idx, name in enumerate(export_data.columns)}
+        total_col = col_idx["Total Rupiah"]
+        after_col = col_idx["Setelah Diskon"]
+        gross_col = col_idx["Gross Sales"]
+        net_col = col_idx["Net Sales"]
+        tax_col = col_idx["Tax"]
+        for r in range(1, n_data + 1):
+            excel_r = r + 1
+            data_sheet.write_formula(r, total_col,
+                f"={_excel_col(gross_col)}{excel_r}+{_excel_col(tax_col)}{excel_r}",
+                money_fmt, float(export_data.iloc[r - 1]["Total Rupiah"]))
+            data_sheet.write_formula(r, after_col,
+                f"={_excel_col(net_col)}{excel_r}+{_excel_col(tax_col)}{excel_r}",
+                money_fmt, float(export_data.iloc[r - 1]["Setelah Diskon"]))
+        data_sheet.set_column(0, len(export_data.columns) - 1, 16)
+        for col_name in ("Items", "Category", "Brand", "Nama Produk", "Alasan Cek"):
+            if col_name in col_idx:
+                data_sheet.set_column(col_idx[col_name], col_idx[col_name], 34)
+        if "SKU" in col_idx:
+            data_sheet.set_column(col_idx["SKU"], col_idx["SKU"], 19)
+
+        # ---------------- Top sheets ----------------
+        def write_top_sheet(sheet_name: str, top: pd.DataFrame, metric: str):
+            headers = ["No", "SKU", "Nama Produk", "Kategori", "Qty", "Harga Satuan Rata-rata", "Total Rupiah", "Setelah Diskon"]
+            ws = workbook.add_worksheet(sheet_name)
+            writer.sheets[sheet_name] = ws
+            for c, header in enumerate(headers):
+                ws.write(0, c, header, workbook.add_format({
+                    "bold": True, "font_color": "white", "bg_color": "#243B53",
+                    "border": 1, "align": "center", "valign": "vcenter", "text_wrap": True,
+                }))
+            sku_data_col = _excel_col(col_idx["SKU"])
+            qty_data_col = _excel_col(col_idx["Quantity"])
+            total_data_col = _excel_col(total_col)
+            after_data_col = _excel_col(after_col)
+            for r, (_, item) in enumerate(top.iterrows(), start=1):
+                excel_r = r + 1
+                ws.write_number(r, 0, int(item["No"]), cell_center_fmt)
+                ws.write_string(r, 1, str(item["SKU"]), cell_center_fmt)
+                ws.write_string(r, 2, str(item["Nama Produk"]))
+                ws.write_string(r, 3, str(item["Kategori"]))
+                ws.write_formula(r, 4,
+                    f"=SUMIF(Data!${sku_data_col}$2:${sku_data_col}${data_last},B{excel_r},Data!${qty_data_col}$2:${qty_data_col}${data_last})",
+                    qty_fmt, float(item["Qty"]))
+                ws.write_formula(r, 6,
+                    f"=SUMIF(Data!${sku_data_col}$2:${sku_data_col}${data_last},B{excel_r},Data!${total_data_col}$2:${total_data_col}${data_last})",
+                    money_fmt, float(item["Total Rupiah"]))
+                ws.write_formula(r, 7,
+                    f"=SUMIF(Data!${sku_data_col}$2:${sku_data_col}${data_last},B{excel_r},Data!${after_data_col}$2:${after_data_col}${data_last})",
+                    money_fmt, float(item["Setelah Diskon"]))
+                ws.write_formula(r, 5, f"=IFERROR(G{excel_r}/E{excel_r},0)", money_fmt,
+                    float(item["Harga Satuan Rata-rata"]))
+            total_row = len(top) + 1
+            ws.write(total_row, 0, "TOTAL", workbook.add_format({"bold": True, "top": 1}))
+            for c in (4, 6, 7):
+                col_letter = _excel_col(c)
+                if len(top):
+                    ws.write_formula(total_row, c, f"=SUM({col_letter}2:{col_letter}{len(top)+1})", total_fmt,
+                        float(top["Qty"].sum()) if c == 4 else float(top["Total Rupiah" if c == 6 else "Setelah Diskon"].sum()))
+                else:
+                    ws.write_number(total_row, c, 0, total_fmt)
+            if metric == "Qty":
+                tie = top_qty_tie
+                title = "TOP 20 PRODUK BERDASARKAN QTY"
+            else:
+                tie = top_rupiah_tie
+                title = "TOP 20 PRODUK BERDASARKAN TOTAL RUPIAH"
+            note_row = total_row + 2
+            ws.merge_range(note_row, 0, note_row, 7,
+                f"{title} | Periode: {period} | Outlet: {outlet}", title_fmt)
+            if tie.get("excluded_tied", 0) > 0:
+                tie_text = f"Seri pada batas peringkat 20: nilai {tie['boundary_value']:,.2f}; {tie['excluded_tied']} produk lain tidak masuk daftar 20 besar."
+            else:
+                tie_text = "Tidak ada produk lain yang seri pada nilai batas peringkat 20."
+            ws.merge_range(note_row + 1, 0, note_row + 1, 7, tie_text, note_fmt)
+            ws.freeze_panes(1, 0)
+            ws.set_row(0, 34)
+            ws.set_column("A:A", 7)
+            ws.set_column("B:B", 19)
+            wrap_fmt = workbook.add_format({"text_wrap": True, "valign": "vcenter"})
+            ws.set_column("C:C", 48, wrap_fmt)
+            ws.set_column("D:D", 35, wrap_fmt)
+            for row_number in range(1, len(top) + 1):
+                ws.set_row(row_number, 34, cell_center_fmt)
+            ws.set_column("E:E", 12, qty_fmt)
+            ws.set_column("F:H", 22, money_fmt)
+            ws.autofilter(0, 0, max(len(top), 1), 7)
+
+        write_top_sheet("Top 20 Qty", top_qty, "Qty")
+        write_top_sheet("Top 20 Rupiah", top_rupiah, "Total Rupiah")
+
+        # ---------------- Total per Brand ----------------
+        brand_summary = (
+            export_data.groupby("Brand Laporan", dropna=False)
+            .agg(Qty=("Quantity", "sum"), **{"Jumlah Baris": ("SKU", "size")})
+            .reset_index()
+        )
+        brand_money = export_data.assign(
+            _gross=export_data["Total Rupiah"], _after=export_data["Setelah Diskon"]
+        ).groupby("Brand Laporan", dropna=False).agg(
+            **{"Total Rupiah": ("_gross", "sum"), "Setelah Diskon": ("_after", "sum")}
+        ).reset_index()
+        brand_summary = brand_summary.merge(brand_money, on="Brand Laporan", how="left")
+        brand_ws = _write_dataframe_with_style(writer, brand_summary,
+            "Total per Brand", ["Total Rupiah", "Setelah Diskon"])
+        brand_key_col = _excel_col(col_idx["Brand Laporan"])
+        qty_key_col = _excel_col(col_idx["Quantity"])
+        for r, row in enumerate(brand_summary.to_dict("records"), start=1):
+            excel_r = r + 1
+            brand_ws.write_formula(r, 1,
+                f"=SUMIF(Data!${brand_key_col}$2:${brand_key_col}${data_last},A{excel_r},Data!${qty_key_col}$2:${qty_key_col}${data_last})",
+                qty_fmt, float(row["Qty"]))
+            brand_ws.write_formula(r, 2,
+                f"=COUNTIF(Data!${brand_key_col}$2:${brand_key_col}${data_last},A{excel_r})",
+                qty_fmt, float(row["Jumlah Baris"]))
+            brand_ws.write_formula(r, 3,
+                f"=SUMIF(Data!${brand_key_col}$2:${brand_key_col}${data_last},A{excel_r},Data!${_excel_col(total_col)}$2:${_excel_col(total_col)}${data_last})",
+                money_fmt, float(row["Total Rupiah"]))
+            brand_ws.write_formula(r, 4,
+                f"=SUMIF(Data!${brand_key_col}$2:${brand_key_col}${data_last},A{excel_r},Data!${_excel_col(after_col)}$2:${_excel_col(after_col)}${data_last})",
+                money_fmt, float(row["Setelah Diskon"]))
+
+        # ---------------- Total per Kategori ----------------
+        category_summary = (
+            export_data.groupby(["Category", "Tipe Produk"], dropna=False)
+            .agg(Qty=("Quantity", "sum"), **{"Jumlah Baris": ("SKU", "size")})
+            .reset_index()
+        )
+        category_money = export_data.assign(
+            _gross=export_data["Total Rupiah"], _after=export_data["Setelah Diskon"]
+        ).groupby(["Category", "Tipe Produk"], dropna=False).agg(
+            **{"Total Rupiah": ("_gross", "sum"), "Setelah Diskon": ("_after", "sum")}
+        ).reset_index()
+        category_summary = category_summary.merge(category_money, on=["Category", "Tipe Produk"], how="left")
+        category_ws = _write_dataframe_with_style(writer, category_summary,
+            "Total per Kategori", ["Total Rupiah", "Setelah Diskon"])
+        category_key_col = _excel_col(col_idx["Category"])
+        type_key_col = _excel_col(col_idx["Tipe Produk"])
+        for r, row in enumerate(category_summary.to_dict("records"), start=1):
+            excel_r = r + 1
+            category_ws.write_formula(r, 2,
+                f"=SUMIFS(Data!${qty_key_col}$2:${qty_key_col}${data_last},Data!${category_key_col}$2:${category_key_col}${data_last},A{excel_r},Data!${type_key_col}$2:${type_key_col}${data_last},B{excel_r})",
+                qty_fmt, float(row["Qty"]))
+            category_ws.write_formula(r, 3,
+                f"=COUNTIFS(Data!${category_key_col}$2:${category_key_col}${data_last},A{excel_r},Data!${type_key_col}$2:${type_key_col}${data_last},B{excel_r})",
+                qty_fmt, float(row["Jumlah Baris"]))
+            category_ws.write_formula(r, 4,
+                f"=SUMIFS(Data!${_excel_col(total_col)}$2:${_excel_col(total_col)}${data_last},Data!${category_key_col}$2:${category_key_col}${data_last},A{excel_r},Data!${type_key_col}$2:${type_key_col}${data_last},B{excel_r})",
+                money_fmt, float(row["Total Rupiah"]))
+            category_ws.write_formula(r, 5,
+                f"=SUMIFS(Data!${_excel_col(after_col)}$2:${_excel_col(after_col)}${data_last},Data!${category_key_col}$2:${category_key_col}${data_last},A{excel_r},Data!${type_key_col}$2:${type_key_col}${data_last},B{excel_r})",
+                money_fmt, float(row["Setelah Diskon"]))
+
+        # ---------------- Laporan WA ----------------
+        wa = workbook.add_worksheet("Laporan WA")
+        writer.sheets["Laporan WA"] = wa
+        wa.write("A1", "Customer (isi manual di E1)", label_fmt)
+        wa.write("E1", customer.strip(), input_fmt)
+        wa.merge_range("A3:D3", "LAPORAN WHATSAPP", title_fmt)
+        wa.write("A5", "Outlet", label_fmt); wa.write("B5", outlet)
+        wa.write("A6", "Periode", label_fmt); wa.write("B6", period)
+        wa.write("A7", "Acara/Lokasi", label_fmt); wa.write("B7", event_title or outlet)
+        wa.write("A8", "Basis Rupiah WA", label_fmt); wa.write("B8", wa_basis)
+        wa.write("A10", "Ringkasan", title_fmt)
+        labels = [
+            ("Buku - Qty", summary["Buku"]["qty"]),
+            ("Buku - Total Rupiah", summary["Buku"]["gross"]),
+            ("Buku - Setelah Diskon", summary["Buku"]["after"]),
+            ("Merchandise - Qty", summary["Merchandise"]["qty"]),
+            ("Merchandise - Total Rupiah", summary["Merchandise"]["gross"]),
+            ("Merchandise - Setelah Diskon", summary["Merchandise"]["after"]),
+            ("ATK - Qty", summary["ATK"]["qty"]),
+            ("ATK - Total Rupiah", summary["ATK"]["gross"]),
+            ("ATK - Setelah Diskon", summary["ATK"]["after"]),
+            ("Custom Amount - Baris", summary["Custom Amount"]["rows"]),
+            ("Custom Amount - Total Rupiah", summary["Custom Amount"]["gross"]),
+            ("Custom Amount - Setelah Diskon", summary["Custom Amount"]["after"]),
+            ("Total Qty", summary["Total"]["qty"]),
+            ("Total Rupiah", summary["Total"]["gross"]),
+            ("Total Setelah Diskon", summary["Total"]["after"]),
+            ("Transaksi", summary["Total"]["transactions"]),
+            ("Refund penuh dihapus", len(matched_refunds)),
+            ("Temuan perlu cek", len(issues)),
+        ]
+        for i, (label, value) in enumerate(labels, start=11):
+            wa.write(i - 1, 0, label, label_fmt)
+            wa.write(i - 1, 1, value, money_fmt if "Rupiah" in label or "Diskon" in label else qty_fmt)
+        # Pesan WhatsApp menggunakan E1 sebagai input customer. Jika E1 diubah di Excel,
+        # teks pada A32 ikut menyesuaikan secara otomatis.
+        wa.write("A31", "Teks siap salin ke WhatsApp", title_fmt)
+        wa_text_fmt = workbook.add_format({"text_wrap": True, "valign": "top", "border": 1})
+        message_lines = wa_text.split("\n")
+        formula_lines = []
+        customer_line_value = customer.strip()
+        for line in message_lines:
+            if line.startswith("Customer:"):
+                prefix = "Customer: "
+                formula_lines.append(
+                    '"' + _excel_escape(prefix) + '"&IF($E$1="","[isi manual]",$E$1)'
+                )
+            else:
+                formula_lines.append('"' + _excel_escape(line) + '"')
+        message_formula = "=" + '&CHAR(10)&'.join(formula_lines)
+        wa.merge_range("A32:H46", "", wa_text_fmt)
+        wa.write_formula("A32", message_formula, wa_text_fmt, wa_text)
+        wa.set_column("A:A", 34)
+        wa.set_column("B:B", 22)
+        wa.set_column("C:D", 16)
+        wa.set_column("E:E", 22)
+        wa.set_column("F:H", 14)
+        wa.set_row(31, 28)
+
+        # ---------------- Pemeriksaan ----------------
+        audit_rows = []
+        if not matched_refunds.empty:
+            for _, row in matched_refunds.iterrows():
+                audit_rows.append({
+                    "Jenis": "Refund penuh dihapus berpasangan",
+                    "Tanggal": row.get("Tanggal refund", ""),
+                    "No. Struk": row.get("No. Struk", ""),
+                    "SKU": row.get("SKU", ""),
+                    "Barang": row.get("Nama barang", ""),
+                    "Keterangan": f"Qty jual {row.get('Qty penjualan')} | Qty refund {row.get('Qty refund')} | Penjualan dan refund sama-sama dikeluarkan.",
+                })
+        if not issues.empty:
+            audit_rows.extend(issues.to_dict("records"))
+        if custom_rows_count:
+            audit_rows.append({
+                "Jenis": "Custom Amount tidak diranking",
+                "Tanggal": "",
+                "No. Struk": "",
+                "SKU": "",
+                "Barang": "Custom Amount",
+                "Keterangan": f"{custom_rows_count} baris. Nilai tetap dilaporkan di ringkasan.",
+            })
+        for label, tie in (("Seri Top 20 Qty", top_qty_tie), ("Seri Top 20 Rupiah", top_rupiah_tie)):
+            if tie.get("excluded_tied", 0) > 0:
+                audit_rows.append({
+                    "Jenis": label,
+                    "Tanggal": "",
+                    "No. Struk": "",
+                    "SKU": "",
+                    "Barang": "",
+                    "Keterangan": f"Nilai batas {tie['boundary_value']}; {tie['excluded_tied']} produk seri tidak masuk Top 20.",
+                })
+        if not audit_rows:
+            audit_rows.append({
+                "Jenis": "Tidak ada temuan",
+                "Tanggal": "",
+                "No. Struk": "",
+                "SKU": "",
+                "Barang": "",
+                "Keterangan": "Tidak ada pengecualian yang terdeteksi.",
+            })
+        audit_df = pd.DataFrame(audit_rows)
+        _write_dataframe_with_style(writer, audit_df, "Pemeriksaan")
+
+    output.seek(0)
+    return output.getvalue()
+
+
+def _excel_col(index: int) -> str:
+    """0-based index to Excel column letters."""
+    result = ""
+    n = index + 1
+    while n:
+        n, rem = divmod(n - 1, 26)
+        result = chr(65 + rem) + result
+    return result
+
+
+def build_history_csv(raw: pd.DataFrame) -> bytes:
+    """Simpan semua baris sumber termasuk Refund agar bisa dipakai sebagai riwayat.
+    Refund yang datang pada hari berikutnya masih bisa dicocokkan dengan Payment lama.
+    """
+    return raw[MOKA_COLUMNS].to_csv(index=False).encode("utf-8-sig")
+
+
+# ============================================================
+# STREAMLIT APP
+# ============================================================
+
+st.set_page_config(page_title=APP_TITLE, page_icon="📊", layout="wide")
+st.title("📊 " + APP_TITLE)
+st.caption(
+    "Unggah laporan Moka Report Item Details. Aplikasi membuat dua file Excel: "
+    "Dengan ATK dan Tanpa ATK, lengkap dengan Top 20 Qty, Top 20 Rupiah, data transaksi, ringkasan brand/kategori, dan laporan WhatsApp."
+)
+
+with st.expander("Cara membuat laporan kumulatif setiap hari", expanded=True):
+    st.markdown(
+        """
+        - **Hari pertama:** unggah laporan Moka untuk periode yang diinginkan.
+        - **Hari berikutnya:** unggah file **Riwayat_Moka_Kumulatif.csv** hasil unduhan hari sebelumnya bersama CSV Moka terbaru.
+        - Bila laporan Moka yang diunduh sudah mencakup sejak hari pertama sampai hari berjalan, cukup unggah laporan Moka tersebut saja.
+        - Baris yang tumpang tindih antarfile akan dideduplikasi. Riwayat CSV menyimpan seluruh baris sumber agar refund di hari berikutnya masih dapat dicocokkan dengan penjualan sebelumnya.
+        """
+    )
+
+left, right = st.columns(2)
+with left:
+    history_files = st.file_uploader(
+        "Riwayat transaksi kumulatif (opsional)",
+        type=["csv"],
+        accept_multiple_files=True,
+        key="history_files",
+        help="Unggah Riwayat_Moka_Kumulatif.csv dari proses sebelumnya bila laporan hari ini hanya berisi transaksi baru.",
+    )
+with right:
+    current_files = st.file_uploader(
+        "Laporan Moka terbaru (CSV; bisa lebih dari satu)",
+        type=["csv"],
+        accept_multiple_files=True,
+        key="current_files",
+        help="Pilih satu atau beberapa file Report Item Details dari Moka POS.",
+    )
+
+col1, col2, col3 = st.columns(3)
+with col1:
+    event_title = st.text_input("Nama acara/lokasi laporan", value="Eureka Bookhouse")
+with col2:
+    customer_input = st.text_input("Jumlah customer (opsional; boleh diisi di Excel)", value="")
+with col3:
+    wa_basis = st.selectbox(
+        "Basis Rupiah untuk laporan WhatsApp",
+        ["Sebelum diskon", "Setelah diskon"],
+        index=0,
+    )
+
+all_uploads = list(history_files or []) + list(current_files or [])
+if all_uploads:
+    try:
+        raw, source_notes = combine_reports(all_uploads)
+        if raw.empty:
+            st.warning("File terbaca, tetapi tidak ada baris transaksi.")
+        else:
+            cleaned, matched_refunds, issues = clean_transactions(raw)
+            classified = classify_products(cleaned)
+            review_items = classified[classified["Perlu Dicek"]].copy()
+            if not review_items.empty:
+                review_issues = []
+                review_unique = review_items[["Brand", "Items", "Category", "SKU", "Alasan Cek"]].drop_duplicates()
+                for _, item in review_unique.iterrows():
+                    review_issues.append({
+                        "Jenis": "Brand/produk perlu dicek",
+                        "Tanggal": "",
+                        "No. Struk": "",
+                        "SKU": item["SKU"],
+                        "Barang": item["Items"],
+                        "Keterangan": f"Brand: {item['Brand']} | Kategori: {item['Category']} | Alasan: {item['Alasan Cek']}",
+                    })
+                issues = pd.concat([issues, pd.DataFrame(review_issues)], ignore_index=True)
+            period = format_date_range(raw)
+            date_tag = report_date_tag(raw)
+            outlet_values = sorted(set(normalize_text(raw["Outlet"])) - {""})
+            outlet = ", ".join(outlet_values) if outlet_values else "-"
+
+            st.subheader("Pemeriksaan file sumber")
+            st.dataframe(pd.DataFrame(source_notes), use_container_width=True, hide_index=True)
+            metric1, metric2, metric3, metric4 = st.columns(4)
+            metric1.metric("Baris sumber kumulatif", f"{len(raw):,}")
+            metric2.metric("Payment setelah pembersihan", f"{len(classified):,}")
+            metric3.metric("Pasangan refund dihapus", f"{len(matched_refunds):,}")
+            metric4.metric("Temuan perlu dicek", f"{len(issues):,}")
+
+            if not matched_refunds.empty:
+                with st.expander("Refund penuh yang berhasil dicocokkan", expanded=False):
+                    st.dataframe(matched_refunds, use_container_width=True, hide_index=True)
+            if not issues.empty:
+                st.warning("Ada refund/event/produk yang perlu diperiksa. File Excel tetap dibuat dan seluruh temuan dicantumkan pada sheet Pemeriksaan.")
+                with st.expander("Lihat temuan yang perlu dicek", expanded=True):
+                    st.dataframe(issues, use_container_width=True, hide_index=True)
+
+            # Validasi/pengenalan brand dan item baru.
+            if not review_items.empty:
+                review_list = (
+                    review_items[["Brand", "Items", "Category", "SKU", "Alasan Cek"]]
+                    .drop_duplicates()
+                    .sort_values(["Brand", "Items"], kind="mergesort")
+                )
+                with st.expander(f"Brand/barang yang perlu dicek ({len(review_list)} jenis)", expanded=False):
+                    st.dataframe(review_list, use_container_width=True, hide_index=True)
+
+            # Ruang lingkup file.
+            scopes = {
+                "Dengan ATK": classified.copy(),
+                "Tanpa ATK": classified[~classified["Tipe Produk"].eq("ATK")].copy(),
+            }
+
+            st.subheader("Ringkasan penjualan")
+            tabs = st.tabs(["Dengan ATK", "Tanpa ATK"])
+            generated: dict[str, bytes] = {}
+            for tab, (scope_name, scoped_data) in zip(tabs, scopes.items()):
+                with tab:
+                    agg = aggregate_sku(scoped_data)
+                    top_qty, tie_qty = rank_top20(agg, "Qty")
+                    top_rupiah, tie_rupiah = rank_top20(agg, "Total Rupiah")
+                    summary = summarize_scope(scoped_data)
+                    total_key = "after" if wa_basis == "Setelah diskon" else "gross"
+
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Qty total", f"{summary['Total']['qty']:,.0f}")
+                    m2.metric("Total rupiah", rupiah(summary["Total"]["gross"]))
+                    m3.metric("Setelah diskon", rupiah(summary["Total"]["after"]))
+                    m4.metric("Transaksi", f"{summary['Total']['transactions']:,}")
+
+                    split_rows = []
+                    for product_type in ["Buku", "Merchandise", "ATK", "Custom Amount", "Perlu Cek"]:
+                        item = summary[product_type]
+                        split_rows.append({
+                            "Tipe Produk": product_type,
+                            "Jumlah Baris": item["rows"],
+                            "Qty": item["qty"],
+                            "Total Rupiah": item["gross"],
+                            "Setelah Diskon": item["after"],
+                        })
+                    st.dataframe(pd.DataFrame(split_rows), use_container_width=True, hide_index=True)
+
+                    rank_tab1, rank_tab2 = st.tabs(["Top 20 Qty", "Top 20 Rupiah"])
+                    with rank_tab1:
+                        st.dataframe(top_qty, use_container_width=True, hide_index=True)
+                        if tie_qty["excluded_tied"]:
+                            st.info(f"Seri di batas Top 20 Qty: {tie_qty['excluded_tied']} produk lain tidak masuk.")
+                    with rank_tab2:
+                        st.dataframe(top_rupiah, use_container_width=True, hide_index=True)
+                        if tie_rupiah["excluded_tied"]:
+                            st.info(f"Seri di batas Top 20 Rupiah: {tie_rupiah['excluded_tied']} produk lain tidak masuk.")
+
+                    wa_text = build_wa_text(
+                        scoped_data, summary, period, outlet, event_title,
+                        customer_input, wa_basis, top_rupiah, matched_refunds, issues,
+                        tie_qty, tie_rupiah,
+                    )
+                    st.text_area(
+                        f"Laporan WhatsApp - {scope_name}",
+                        wa_text,
+                        height=440,
+                        key=f"wa_{scope_name}",
+                    )
+
+                    generated[scope_name] = build_excel(
+                        scoped_data, top_qty, top_rupiah, summary, period, outlet,
+                        event_title, customer_input, wa_basis, wa_text,
+                        matched_refunds, issues,
+                        int(scoped_data["Items"].astype(str).str.strip().str.casefold().eq("custom amount").sum()),
+                        tie_qty, tie_rupiah,
+                    )
+
+            st.subheader("Unduh hasil")
+            dl1, dl2, dl3 = st.columns(3)
+            with dl1:
+                st.download_button(
+                    "⬇️ Excel Dengan ATK",
+                    data=generated["Dengan ATK"],
+                    file_name=f"Top20_Dengan_ATK_{date_tag}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+            with dl2:
+                st.download_button(
+                    "⬇️ Excel Tanpa ATK",
+                    data=generated["Tanpa ATK"],
+                    file_name=f"Top20_Tanpa_ATK_{date_tag}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+            with dl3:
+                st.download_button(
+                    "⬇️ Riwayat Moka Kumulatif (CSV)",
+                    data=build_history_csv(raw),
+                    file_name=f"Riwayat_Moka_Kumulatif_{date_tag}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+
+            st.caption(
+                "Penting: untuk laporan hari berikutnya, unggah Riwayat_Moka_Kumulatif.csv dari hari ini "
+                "bersama laporan Moka terbaru. Jika laporan Moka sudah mencakup seluruh tanggal sejak hari pertama, "
+                "unggah laporan kumulatif Moka itu saja."
+            )
+
+    except Exception as exc:
+        st.error(f"Gagal mengolah laporan: {exc}")
+        st.exception(exc)
+else:
+    st.info("Unggah laporan Moka Report Item Details untuk mulai mengolah data.")
