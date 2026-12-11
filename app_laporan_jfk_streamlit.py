@@ -908,7 +908,7 @@ st.set_page_config(page_title=APP_TITLE, page_icon="📊", layout="wide")
 st.title("📊 " + APP_TITLE)
 st.caption(
     "Unggah laporan Moka Report Item Details. Aplikasi membuat dua file Excel: "
-    "Dengan ATK dan Tanpa ATK, lengkap dengan Top 20 Qty, Top 20 Rupiah, data transaksi, ringkasan brand/kategori, dan laporan WhatsApp."
+    "Dengan ATK dan Tanpa ATK, lengkap dengan Best Seller harian dan kumulatif (Top 20 Qty serta Top 20 Rupiah), data transaksi, ringkasan brand/kategori, dan laporan WhatsApp."
 )
 
 with st.expander("Cara membuat laporan kumulatif setiap hari", expanded=True):
@@ -976,20 +976,22 @@ if all_uploads:
             parsed_transaction_dates = pd.to_datetime(
                 classified["Date"], dayfirst=True, errors="coerce"
             ).dt.date
-            available_days = sorted(d for d in parsed_transaction_dates.dropna().unique())
 
             raw_payment_mask = normalize_text(raw["Event Type"]).str.casefold().eq("payment")
             raw_payments = raw.loc[raw_payment_mask].copy()
             raw_payment_dates = pd.to_datetime(
                 raw_payments["Date"], dayfirst=True, errors="coerce"
             ).dt.date
+            # Pilihan hari mengacu pada semua tanggal Payment sumber, termasuk
+            # tanggal ketika seluruh item akhirnya dikeluarkan karena refund penuh.
+            available_days = sorted(d for d in raw_payment_dates.dropna().unique())
             if available_days:
                 selected_daily_date = st.selectbox(
-                    "Tanggal untuk bagian hasil penjualan harian",
+                    "Tanggal Best Seller Harian (default: hari terakhir)",
                     options=available_days,
                     index=len(available_days) - 1,
                     format_func=format_date_id,
-                    help="Default adalah tanggal terbaru. Pilih tanggal lain untuk menampilkan angka harian tanggal tersebut; bagian kedua tetap kumulatif seluruh periode.",
+                    help="Default adalah tanggal terbaru. Pilih tanggal lain untuk melihat Best Seller pada hari tersebut; Best Seller kumulatif tetap mencakup seluruh periode.",
                 )
                 daily_number = available_days.index(selected_daily_date) + 1
                 daily_date_mask = parsed_transaction_dates.eq(selected_daily_date)
@@ -1053,6 +1055,7 @@ if all_uploads:
             generated: dict[str, bytes] = {}
             for tab, (scope_name, scoped_data) in zip(tabs, scopes.items()):
                 with tab:
+                    # Data dan ranking kumulatif: seluruh tanggal dalam laporan.
                     agg = aggregate_sku(scoped_data)
                     top_qty, tie_qty = rank_top20(agg, "Qty")
                     top_rupiah, tie_rupiah = rank_top20(agg, "Total Rupiah")
@@ -1060,6 +1063,19 @@ if all_uploads:
                     # Jumlah transaksi mengikuti seluruh struk Payment sumber,
                     # termasuk struk yang itemnya dihapus karena refund penuh.
                     summary["Total"]["transactions"] = cumulative_transactions
+
+                    # Data dan ranking harian: default tanggal paling akhir yang tersedia.
+                    if selected_daily_date is not None:
+                        daily_scoped_data = scoped_data.loc[
+                            daily_date_mask.reindex(scoped_data.index, fill_value=False)
+                        ].copy()
+                    else:
+                        daily_scoped_data = scoped_data.copy()
+                    daily_agg = aggregate_sku(daily_scoped_data)
+                    daily_top_qty, daily_tie_qty = rank_top20(daily_agg, "Qty")
+                    daily_top_rupiah, daily_tie_rupiah = rank_top20(daily_agg, "Total Rupiah")
+
+                    st.markdown("#### Ringkasan seluruh periode")
                     m1, m2, m3, m4 = st.columns(4)
                     m1.metric("Qty total", f"{summary['Total']['qty']:,.0f}")
                     m2.metric("Total rupiah", rupiah(summary["Total"]["gross"]))
@@ -1078,20 +1094,54 @@ if all_uploads:
                         })
                     st.dataframe(pd.DataFrame(split_rows), use_container_width=True, hide_index=True)
 
-                    rank_tab1, rank_tab2 = st.tabs(["Top 20 Qty", "Top 20 Rupiah"])
-                    with rank_tab1:
+                    daily_view_title = (
+                        "Best Seller Hari Terakhir"
+                        if selected_daily_date == last_report_date
+                        else "Best Seller Harian"
+                    )
+                    st.markdown(
+                        f"### {daily_view_title} — {format_date_id(selected_daily_date) if selected_daily_date is not None else 'Tanggal tidak tersedia'}"
+                    )
+                    if daily_scoped_data.empty:
+                        st.info("Tidak ada transaksi produk pada tanggal yang dipilih.")
+                    else:
+                        daily_rank_tab1, daily_rank_tab2 = st.tabs([
+                            "Top 20 Qty - Harian", "Top 20 Rupiah - Harian"
+                        ])
+                        with daily_rank_tab1:
+                            st.dataframe(daily_top_qty, use_container_width=True, hide_index=True)
+                            if daily_tie_qty["excluded_tied"]:
+                                st.info(
+                                    f"Seri di batas Top 20 Qty harian: "
+                                    f"{daily_tie_qty['excluded_tied']} produk lain tidak masuk."
+                                )
+                        with daily_rank_tab2:
+                            st.dataframe(daily_top_rupiah, use_container_width=True, hide_index=True)
+                            if daily_tie_rupiah["excluded_tied"]:
+                                st.info(
+                                    f"Seri di batas Top 20 Rupiah harian: "
+                                    f"{daily_tie_rupiah['excluded_tied']} produk lain tidak masuk."
+                                )
+
+                    st.markdown("### Best Seller Seluruh Hari Penjualan")
+                    cumulative_rank_tab1, cumulative_rank_tab2 = st.tabs([
+                        "Top 20 Qty - Kumulatif", "Top 20 Rupiah - Kumulatif"
+                    ])
+                    with cumulative_rank_tab1:
                         st.dataframe(top_qty, use_container_width=True, hide_index=True)
                         if tie_qty["excluded_tied"]:
-                            st.info(f"Seri di batas Top 20 Qty: {tie_qty['excluded_tied']} produk lain tidak masuk.")
-                    with rank_tab2:
+                            st.info(
+                                f"Seri di batas Top 20 Qty kumulatif: "
+                                f"{tie_qty['excluded_tied']} produk lain tidak masuk."
+                            )
+                    with cumulative_rank_tab2:
                         st.dataframe(top_rupiah, use_container_width=True, hide_index=True)
                         if tie_rupiah["excluded_tied"]:
-                            st.info(f"Seri di batas Top 20 Rupiah: {tie_rupiah['excluded_tied']} produk lain tidak masuk.")
+                            st.info(
+                                f"Seri di batas Top 20 Rupiah kumulatif: "
+                                f"{tie_rupiah['excluded_tied']} produk lain tidak masuk."
+                            )
 
-                    if selected_daily_date is not None:
-                        daily_scoped_data = scoped_data.loc[daily_date_mask.reindex(scoped_data.index, fill_value=False)].copy()
-                    else:
-                        daily_scoped_data = scoped_data.copy()
                     daily_summary = summarize_scope(daily_scoped_data)
                     daily_summary["Total"]["transactions"] = daily_transactions
                     wa_text = build_wa_text(
