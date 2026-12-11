@@ -8,6 +8,7 @@ from typing import Any
 
 import pandas as pd
 import streamlit as st
+from PIL import Image, ImageDraw, ImageFont
 
 # ============================================================
 # KONFIGURASI
@@ -388,45 +389,41 @@ def classify_products(cleaned: pd.DataFrame) -> pd.DataFrame:
 
 
 def aggregate_sku(data: pd.DataFrame) -> pd.DataFrame:
-    """Agregasi SKU dengan total rupiah sebelum diskon dan setelah diskon."""
+    """Agregasi SKU; Total Rupiah adalah omzet nett (Net Sales + Tax)."""
+    columns = ["SKU", "Nama Produk", "Kategori", "Tipe Produk", "Qty", "Total Rupiah"]
     eligible = data[
         data["SKU"].astype(str).str.strip().ne("")
         & ~data["Items"].astype(str).str.strip().str.casefold().eq("custom amount")
     ].copy()
     if eligible.empty:
-        return pd.DataFrame(columns=[
-            "SKU", "Nama Produk", "Kategori", "Tipe Produk", "Qty",
-            "Harga Satuan Rata-rata", "Total Rupiah", "Setelah Diskon",
-        ])
+        return pd.DataFrame(columns=columns)
 
     rows = []
     for sku, group in eligible.groupby("SKU", sort=False, dropna=False):
         names = group["Nama Produk"].replace("", pd.NA).dropna()
         categories = group["Category"].replace("", pd.NA).dropna()
         product_types = group["Tipe Produk"].replace("", pd.NA).dropna()
-        brand_names = group["Brand Laporan"].replace("", pd.NA).dropna()
         name = names.mode().iloc[0] if not names.empty else "(Nama tidak tersedia)"
         category = categories.mode().iloc[0] if not categories.empty else "-"
         product_type = product_types.mode().iloc[0] if not product_types.empty else "Perlu Cek"
         qty = float(group["Quantity"].sum())
-        gross_tax = float((group["Gross Sales"] + group["Tax"]).sum())
-        after_discount = float((group["Net Sales"] + group["Tax"]).sum())
+        nett_omzet = float((group["Net Sales"] + group["Tax"]).sum())
         rows.append({
             "SKU": str(sku),
             "Nama Produk": name,
             "Kategori": category,
             "Tipe Produk": product_type,
             "Qty": qty,
-            "Harga Satuan Rata-rata": gross_tax / qty if qty else 0.0,
-            "Total Rupiah": gross_tax,
-            "Setelah Diskon": after_discount,
+            "Total Rupiah": nett_omzet,
         })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=columns)
 
 
 def rank_top20(aggregated: pd.DataFrame, metric: str) -> tuple[pd.DataFrame, dict[str, Any]]:
     if aggregated.empty:
-        return aggregated.copy(), {"boundary_value": None, "excluded_tied": 0, "tied_total": 0}
+        empty = aggregated.copy()
+        empty.insert(0, "Top", pd.Series(dtype="int64"))
+        return empty, {"boundary_value": None, "excluded_tied": 0, "tied_total": 0}
     if metric == "Qty":
         ordered = aggregated.sort_values(
             ["Qty", "Total Rupiah", "Nama Produk"],
@@ -451,8 +448,202 @@ def rank_top20(aggregated: pd.DataFrame, metric: str) -> tuple[pd.DataFrame, dic
             "excluded_tied": int(len(excluded)),
             "tied_total": int(len(at_boundary)),
         }
-    top.insert(0, "No", range(1, len(top) + 1))
+    top.insert(0, "Top", range(1, len(top) + 1))
     return top, tie
+
+
+def _load_image_font(size: int, bold: bool = False):
+    """Load a readable system font, with a portable Pillow fallback."""
+    candidates = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+        ] if bold else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        ]
+    )
+    for candidate in candidates:
+        try:
+            return ImageFont.truetype(candidate, size=size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def _wrap_image_text(draw, value: Any, font, max_width: int) -> list[str]:
+    """Wrap a cell's text to fit the image column width."""
+    text_value = "" if value is None or pd.isna(value) else str(value).strip()
+    if not text_value:
+        return [""]
+    words = text_value.split()
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        candidate = word if not current else f"{current} {word}"
+        if draw.textlength(candidate, font=font) <= max_width:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+            current = ""
+        # Split an unusually long unbroken token rather than clipping it.
+        if draw.textlength(word, font=font) <= max_width:
+            current = word
+        else:
+            fragment = ""
+            for char in word:
+                candidate_fragment = fragment + char
+                if fragment and draw.textlength(candidate_fragment, font=font) > max_width:
+                    lines.append(fragment)
+                    fragment = char
+                else:
+                    fragment = candidate_fragment
+            current = fragment
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def format_qty_display(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value or "0")
+    return f"{number:,.2f}".rstrip("0").rstrip(".").replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def format_rupiah_display(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = 0.0
+    return "Rp " + f"{number:,.0f}".replace(",", ".")
+
+
+def build_best_seller_jpeg(
+    top: pd.DataFrame,
+    section_title: str,
+    event_title: str,
+    period_label: str,
+    scope_name: str,
+    ranking_label: str,
+) -> bytes:
+    """Render tabel Best Seller sebagai JPEG landscape siap dikirim."""
+    columns = ["Top", "SKU", "Nama Produk", "Kategori", "Tipe Produk", "Qty", "Total Rupiah"]
+    view = top.copy()
+    if "No" in view.columns and "Top" not in view.columns:
+        view = view.rename(columns={"No": "Top"})
+    for column in columns:
+        if column not in view.columns:
+            view[column] = pd.Series(dtype="object")
+    view = view[columns].copy()
+
+    # Mendekati format workbook contoh: judul terpusat, header biru muda,
+    # tujuh kolom inti, garis tabel hitam, dan tanpa kolom tambahan.
+    widths = [82, 255, 760, 620, 235, 130, 285]
+    margin = 48
+    width = sum(widths) + margin * 2
+    title_font = _load_image_font(38, bold=True)
+    subtitle_font = _load_image_font(25, bold=True)
+    detail_font = _load_image_font(21, bold=False)
+    header_font = _load_image_font(22, bold=True)
+    body_font = _load_image_font(20, bold=False)
+    footer_font = _load_image_font(17, bold=False)
+
+    probe = Image.new("RGB", (width, 100), "white")
+    probe_draw = ImageDraw.Draw(probe)
+    header_h = 66
+    prepared_rows = []
+    row_heights = []
+    for _, row in view.iterrows():
+        cells = [
+            str(row["Top"]),
+            str(row["SKU"]),
+            str(row["Nama Produk"]),
+            str(row["Kategori"]),
+            str(row["Tipe Produk"]),
+            format_qty_display(row["Qty"]),
+            format_rupiah_display(row["Total Rupiah"]),
+        ]
+        wrapped = []
+        for i, value in enumerate(cells):
+            if i in (2, 3):
+                wrapped.append(_wrap_image_text(probe_draw, value, body_font, widths[i] - 28))
+            else:
+                wrapped.append([value])
+        prepared_rows.append(wrapped)
+        max_lines = max(len(lines) for lines in wrapped)
+        row_heights.append(max(58, max_lines * 29 + 24))
+
+    title_h = 72
+    subtitle_h = 46
+    detail_h = 38
+    gap_h = 18
+    footer_h = 54
+    table_h = header_h + sum(row_heights)
+    height = margin + title_h + subtitle_h + detail_h + gap_h + table_h + footer_h + margin
+    image = Image.new("RGB", (width, height), "#FFFFFF")
+    draw = ImageDraw.Draw(image)
+
+    def centered(text_value: str, y: int, font, fill: str):
+        box = draw.textbbox((0, 0), text_value, font=font)
+        text_width = box[2] - box[0]
+        draw.text(((width - text_width) / 2, y), text_value, font=font, fill=fill)
+
+    y = margin
+    centered(section_title, y, title_font, "#172B4D")
+    y += title_h
+    centered(event_title, y, subtitle_font, "#243B53")
+    y += subtitle_h
+    centered(f"{scope_name}  |  Periode {period_label}  |  {ranking_label}", y, detail_font, "#344054")
+    y += detail_h + gap_h
+
+    headers = columns
+    x_positions = [margin]
+    for col_width in widths:
+        x_positions.append(x_positions[-1] + col_width)
+    # Header row.
+    for idx, header in enumerate(headers):
+        x0, x1 = x_positions[idx], x_positions[idx + 1]
+        draw.rectangle((x0, y, x1, y + header_h), fill="#B4C7E7", outline="#1F2937", width=2)
+        bbox = draw.textbbox((0, 0), header, font=header_font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        draw.text((x0 + (widths[idx] - tw) / 2, y + (header_h - th) / 2 - 2), header,
+                  font=header_font, fill="#111827")
+    y += header_h
+
+    for row_idx, wrapped in enumerate(prepared_rows):
+        row_h = row_heights[row_idx]
+        fill = "#FFFFFF" if row_idx % 2 == 0 else "#F7F9FC"
+        for idx, lines in enumerate(wrapped):
+            x0, x1 = x_positions[idx], x_positions[idx + 1]
+            draw.rectangle((x0, y, x1, y + row_h), fill=fill, outline="#344054", width=1)
+            line_height = 29
+            block_height = len(lines) * line_height
+            text_y = y + (row_h - block_height) / 2
+            align = "left" if idx in (1, 2, 3) else ("right" if idx in (5, 6) else "center")
+            for line in lines:
+                bbox = draw.textbbox((0, 0), line, font=body_font)
+                tw = bbox[2] - bbox[0]
+                if align == "left":
+                    tx = x0 + 12
+                elif align == "right":
+                    tx = x1 - tw - 12
+                else:
+                    tx = x0 + (widths[idx] - tw) / 2
+                draw.text((tx, text_y), line, font=body_font, fill="#101828")
+                text_y += line_height
+        y += row_h
+
+    footer = "Total Rupiah = Net Sales + Tax (omzet nett setelah diskon)"
+    footer_y = y + 17
+    draw.text((margin, footer_y), footer, font=footer_font, fill="#475467")
+
+    output = io.BytesIO()
+    image.save(output, format="JPEG", quality=94, optimize=True, dpi=(180, 180))
+    output.seek(0)
+    return output.getvalue()
 
 
 # ============================================================
@@ -664,70 +855,71 @@ def build_excel(
 
         # ---------------- Top sheets ----------------
         def write_top_sheet(sheet_name: str, top: pd.DataFrame, metric: str):
-            headers = ["No", "SKU", "Nama Produk", "Kategori", "Qty", "Harga Satuan Rata-rata", "Total Rupiah", "Setelah Diskon"]
+            # Format mengikuti contoh Excel: Top, SKU, Nama Produk, Kategori,
+            # Tipe Produk, Qty, Total Rupiah (nett omzet setelah diskon).
+            headers = ["Top", "SKU", "Nama Produk", "Kategori", "Tipe Produk", "Qty", "Total Rupiah"]
             ws = workbook.add_worksheet(sheet_name)
             writer.sheets[sheet_name] = ws
+            ws.merge_range(0, 0, 0, 6, f"Rekap Penjualan {event_title}",
+                           workbook.add_format({"bold": True, "font_size": 16, "align": "center", "valign": "vcenter"}))
+            ws.merge_range(1, 0, 1, 6, f"Periode {period}",
+                           workbook.add_format({"bold": True, "font_size": 12, "align": "center", "valign": "vcenter"}))
+            header_fmt = workbook.add_format({
+                "bold": True, "font_color": "#111111", "bg_color": "#B4C7E7",
+                "border": 1, "align": "center", "valign": "vcenter", "text_wrap": True,
+            })
+            cell_fmt = workbook.add_format({"border": 1, "valign": "vcenter"})
+            center_fmt = workbook.add_format({"border": 1, "align": "center", "valign": "vcenter"})
+            qty_cell_fmt = workbook.add_format({"border": 1, "align": "right", "num_format": "#,##0"})
+            money_cell_fmt = workbook.add_format({"border": 1, "align": "right", "num_format": '"Rp" #,##0;[Red]("Rp" #,##0)'})
+            header_row = 3
             for c, header in enumerate(headers):
-                ws.write(0, c, header, workbook.add_format({
-                    "bold": True, "font_color": "white", "bg_color": "#243B53",
-                    "border": 1, "align": "center", "valign": "vcenter", "text_wrap": True,
-                }))
+                ws.write(header_row, c, header, header_fmt)
+
             sku_data_col = _excel_col(col_idx["SKU"])
             qty_data_col = _excel_col(col_idx["Quantity"])
-            total_data_col = _excel_col(total_col)
-            after_data_col = _excel_col(after_col)
-            for r, (_, item) in enumerate(top.iterrows(), start=1):
+            nett_data_col = _excel_col(after_col)
+            for r, (_, item) in enumerate(top.iterrows(), start=header_row + 1):
                 excel_r = r + 1
-                ws.write_number(r, 0, int(item["No"]), cell_center_fmt)
-                ws.write_string(r, 1, str(item["SKU"]), cell_center_fmt)
-                ws.write_string(r, 2, str(item["Nama Produk"]))
-                ws.write_string(r, 3, str(item["Kategori"]))
-                ws.write_formula(r, 4,
+                ws.write_number(r, 0, int(item["Top"]), center_fmt)
+                ws.write_string(r, 1, str(item["SKU"]), cell_fmt)
+                ws.write_string(r, 2, str(item["Nama Produk"]), cell_fmt)
+                ws.write_string(r, 3, str(item["Kategori"]), cell_fmt)
+                ws.write_string(r, 4, str(item["Tipe Produk"]), center_fmt)
+                ws.write_formula(r, 5,
                     f"=SUMIF(Data!${sku_data_col}$2:${sku_data_col}${data_last},B{excel_r},Data!${qty_data_col}$2:${qty_data_col}${data_last})",
-                    qty_fmt, float(item["Qty"]))
+                    qty_cell_fmt, float(item["Qty"]))
                 ws.write_formula(r, 6,
-                    f"=SUMIF(Data!${sku_data_col}$2:${sku_data_col}${data_last},B{excel_r},Data!${total_data_col}$2:${total_data_col}${data_last})",
-                    money_fmt, float(item["Total Rupiah"]))
-                ws.write_formula(r, 7,
-                    f"=SUMIF(Data!${sku_data_col}$2:${sku_data_col}${data_last},B{excel_r},Data!${after_data_col}$2:${after_data_col}${data_last})",
-                    money_fmt, float(item["Setelah Diskon"]))
-                ws.write_formula(r, 5, f"=IFERROR(G{excel_r}/E{excel_r},0)", money_fmt,
-                    float(item["Harga Satuan Rata-rata"]))
-            total_row = len(top) + 1
-            ws.write(total_row, 0, "TOTAL", workbook.add_format({"bold": True, "top": 1}))
-            for c in (4, 6, 7):
-                col_letter = _excel_col(c)
-                if len(top):
-                    ws.write_formula(total_row, c, f"=SUM({col_letter}2:{col_letter}{len(top)+1})", total_fmt,
-                        float(top["Qty"].sum()) if c == 4 else float(top["Total Rupiah" if c == 6 else "Setelah Diskon"].sum()))
-                else:
-                    ws.write_number(total_row, c, 0, total_fmt)
+                    f"=SUMIF(Data!${sku_data_col}$2:${sku_data_col}${data_last},B{excel_r},Data!${nett_data_col}$2:${nett_data_col}${data_last})",
+                    money_cell_fmt, float(item["Total Rupiah"]))
+                ws.set_row(r, 32)
+
+            note_row = header_row + len(top) + 2
             if metric == "Qty":
                 tie = top_qty_tie
                 title = "TOP 20 PRODUK BERDASARKAN QTY"
             else:
                 tie = top_rupiah_tie
-                title = "TOP 20 PRODUK BERDASARKAN TOTAL RUPIAH"
-            note_row = total_row + 2
-            ws.merge_range(note_row, 0, note_row, 7,
-                f"{title} | Periode: {period} | Outlet: {outlet}", title_fmt)
+                title = "TOP 20 PRODUK BERDASARKAN TOTAL RUPIAH (NETT OMZET)"
+            ws.merge_range(note_row, 0, note_row, 6, title, title_fmt)
             if tie.get("excluded_tied", 0) > 0:
                 tie_text = f"Seri pada batas peringkat 20: nilai {tie['boundary_value']:,.2f}; {tie['excluded_tied']} produk lain tidak masuk daftar 20 besar."
             else:
                 tie_text = "Tidak ada produk lain yang seri pada nilai batas peringkat 20."
-            ws.merge_range(note_row + 1, 0, note_row + 1, 7, tie_text, note_fmt)
-            ws.freeze_panes(1, 0)
-            ws.set_row(0, 34)
-            ws.set_column("A:A", 7)
-            ws.set_column("B:B", 19)
-            wrap_fmt = workbook.add_format({"text_wrap": True, "valign": "vcenter"})
-            ws.set_column("C:C", 48, wrap_fmt)
-            ws.set_column("D:D", 35, wrap_fmt)
-            for row_number in range(1, len(top) + 1):
-                ws.set_row(row_number, 34, cell_center_fmt)
-            ws.set_column("E:E", 12, qty_fmt)
-            ws.set_column("F:H", 22, money_fmt)
-            ws.autofilter(0, 0, max(len(top), 1), 7)
+            ws.merge_range(note_row + 1, 0, note_row + 1, 6, tie_text, note_fmt)
+            ws.freeze_panes(header_row + 1, 0)
+            ws.set_row(0, 30)
+            ws.set_row(1, 25)
+            ws.set_row(header_row, 30)
+            ws.set_column("A:A", 8)
+            ws.set_column("B:B", 20)
+            ws.set_column("C:C", 62)
+            ws.set_column("D:D", 58)
+            ws.set_column("E:E", 18)
+            ws.set_column("F:F", 12)
+            ws.set_column("G:G", 22)
+            if len(top):
+                ws.autofilter(header_row, 0, header_row + len(top), 6)
 
         write_top_sheet("Top 20 Qty", top_qty, "Qty")
         write_top_sheet("Top 20 Rupiah", top_rupiah, "Total Rupiah")
@@ -893,6 +1085,11 @@ def _excel_col(index: int) -> str:
     return result
 
 
+def safe_file_part(value: str) -> str:
+    """Make a readable Windows-safe file name fragment."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(value)).strip("_") or "Laporan"
+
+
 def build_history_csv(raw: pd.DataFrame) -> bytes:
     """Simpan semua baris sumber termasuk Refund agar bisa dipakai sebagai riwayat.
     Refund yang datang pada hari berikutnya masih bisa dicocokkan dengan Payment lama.
@@ -908,7 +1105,7 @@ st.set_page_config(page_title=APP_TITLE, page_icon="📊", layout="wide")
 st.title("📊 " + APP_TITLE)
 st.caption(
     "Unggah laporan Moka Report Item Details. Aplikasi membuat dua file Excel: "
-    "Dengan ATK dan Tanpa ATK, lengkap dengan Best Seller harian dan kumulatif (Top 20 Qty serta Top 20 Rupiah), data transaksi, ringkasan brand/kategori, dan laporan WhatsApp."
+    "Dengan ATK dan Tanpa ATK, lengkap dengan Best Seller harian dan kumulatif (Top 20 Qty serta Top 20 Rupiah), data transaksi, ringkasan brand/kategori, laporan WhatsApp, serta unduhan foto JPEG siap kirim untuk setiap tabel Best Seller."
 )
 
 with st.expander("Cara membuat laporan kumulatif setiap hari", expanded=True):
@@ -1108,6 +1305,8 @@ if all_uploads:
                         daily_rank_tab1, daily_rank_tab2 = st.tabs([
                             "Top 20 Qty - Harian", "Top 20 Rupiah - Harian"
                         ])
+                        daily_period_label = format_date_id(selected_daily_date) if selected_daily_date is not None else "Tanggal tidak tersedia"
+                        daily_date_tag = pd.Timestamp(selected_daily_date).strftime("%d-%m-%Y") if selected_daily_date is not None else date_tag
                         with daily_rank_tab1:
                             st.dataframe(daily_top_qty, use_container_width=True, hide_index=True)
                             if daily_tie_qty["excluded_tied"]:
@@ -1115,6 +1314,17 @@ if all_uploads:
                                     f"Seri di batas Top 20 Qty harian: "
                                     f"{daily_tie_qty['excluded_tied']} produk lain tidak masuk."
                                 )
+                            daily_qty_jpeg = build_best_seller_jpeg(
+                                daily_top_qty, daily_view_title, event_title,
+                                daily_period_label, scope_name, "Top 20 berdasarkan Qty",
+                            )
+                            st.download_button(
+                                "⬇️ Download Foto JPEG - Top 20 Qty Harian",
+                                data=daily_qty_jpeg,
+                                file_name=f"BestSeller_{safe_file_part(scope_name)}_Harian_{daily_date_tag}_Top20_Qty.jpg",
+                                mime="image/jpeg",
+                                key=f"jpeg_daily_qty_{scope_name}",
+                            )
                         with daily_rank_tab2:
                             st.dataframe(daily_top_rupiah, use_container_width=True, hide_index=True)
                             if daily_tie_rupiah["excluded_tied"]:
@@ -1122,11 +1332,27 @@ if all_uploads:
                                     f"Seri di batas Top 20 Rupiah harian: "
                                     f"{daily_tie_rupiah['excluded_tied']} produk lain tidak masuk."
                                 )
+                            daily_rupiah_jpeg = build_best_seller_jpeg(
+                                daily_top_rupiah, daily_view_title, event_title,
+                                daily_period_label, scope_name, "Top 20 berdasarkan Total Rupiah (Nett)",
+                            )
+                            st.download_button(
+                                "⬇️ Download Foto JPEG - Top 20 Rupiah Harian",
+                                data=daily_rupiah_jpeg,
+                                file_name=f"BestSeller_{safe_file_part(scope_name)}_Harian_{daily_date_tag}_Top20_Rupiah.jpg",
+                                mime="image/jpeg",
+                                key=f"jpeg_daily_rupiah_{scope_name}",
+                            )
 
                     st.markdown("### Best Seller Seluruh Hari Penjualan")
                     cumulative_rank_tab1, cumulative_rank_tab2 = st.tabs([
                         "Top 20 Qty - Kumulatif", "Top 20 Rupiah - Kumulatif"
                     ])
+                    cumulative_period_label = format_date_span(first_report_date, last_report_date) if first_report_date is not None and last_report_date is not None else period
+                    cumulative_date_tag = (
+                        f"{pd.Timestamp(first_report_date).strftime('%d-%m-%Y')}_sd_{pd.Timestamp(last_report_date).strftime('%d-%m-%Y')}"
+                        if first_report_date is not None and last_report_date is not None else date_tag
+                    )
                     with cumulative_rank_tab1:
                         st.dataframe(top_qty, use_container_width=True, hide_index=True)
                         if tie_qty["excluded_tied"]:
@@ -1134,6 +1360,17 @@ if all_uploads:
                                 f"Seri di batas Top 20 Qty kumulatif: "
                                 f"{tie_qty['excluded_tied']} produk lain tidak masuk."
                             )
+                        cumulative_qty_jpeg = build_best_seller_jpeg(
+                            top_qty, "Best Seller Seluruh Hari Penjualan", event_title,
+                            cumulative_period_label, scope_name, "Top 20 berdasarkan Qty",
+                        )
+                        st.download_button(
+                            "⬇️ Download Foto JPEG - Top 20 Qty Kumulatif",
+                            data=cumulative_qty_jpeg,
+                            file_name=f"BestSeller_{safe_file_part(scope_name)}_Kumulatif_{cumulative_date_tag}_Top20_Qty.jpg",
+                            mime="image/jpeg",
+                            key=f"jpeg_cumulative_qty_{scope_name}",
+                        )
                     with cumulative_rank_tab2:
                         st.dataframe(top_rupiah, use_container_width=True, hide_index=True)
                         if tie_rupiah["excluded_tied"]:
@@ -1141,6 +1378,17 @@ if all_uploads:
                                 f"Seri di batas Top 20 Rupiah kumulatif: "
                                 f"{tie_rupiah['excluded_tied']} produk lain tidak masuk."
                             )
+                        cumulative_rupiah_jpeg = build_best_seller_jpeg(
+                            top_rupiah, "Best Seller Seluruh Hari Penjualan", event_title,
+                            cumulative_period_label, scope_name, "Top 20 berdasarkan Total Rupiah (Nett)",
+                        )
+                        st.download_button(
+                            "⬇️ Download Foto JPEG - Top 20 Rupiah Kumulatif",
+                            data=cumulative_rupiah_jpeg,
+                            file_name=f"BestSeller_{safe_file_part(scope_name)}_Kumulatif_{cumulative_date_tag}_Top20_Rupiah.jpg",
+                            mime="image/jpeg",
+                            key=f"jpeg_cumulative_rupiah_{scope_name}",
+                        )
 
                     daily_summary = summarize_scope(daily_scoped_data)
                     daily_summary["Total"]["transactions"] = daily_transactions
