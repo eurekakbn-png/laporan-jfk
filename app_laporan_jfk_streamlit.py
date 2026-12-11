@@ -99,10 +99,28 @@ def normalize_text(series: pd.Series) -> pd.Series:
     return series.fillna("").astype(str).str.strip()
 
 
+def parse_moka_dates(values: pd.Series) -> pd.Series:
+    """Parse Moka dates row-by-row so mixed separators are supported.
+
+    Moka exports may contain both DD/MM/YYYY and DD-MM-YYYY when multiple
+    CSV reports are combined. Parsing the entire Series at once can cause
+    pandas to infer one format and turn dates from the other format into NaT.
+    """
+    text_values = values.fillna("").astype(str).str.strip()
+    parsed_lookup = {
+        value: (
+            pd.to_datetime(value, dayfirst=True, errors="coerce")
+            if value else pd.NaT
+        )
+        for value in text_values.unique()
+    }
+    return pd.to_datetime(text_values.map(parsed_lookup), errors="coerce")
+
+
 def format_date_range(raw: pd.DataFrame) -> str:
     if raw.empty or "Date" not in raw.columns:
         return "-"
-    parsed = pd.to_datetime(raw["Date"], dayfirst=True, errors="coerce")
+    parsed = parse_moka_dates(raw["Date"])
     parsed = parsed.dropna()
     if parsed.empty:
         return "-"
@@ -114,7 +132,7 @@ def format_date_range(raw: pd.DataFrame) -> str:
 def report_date_tag(raw: pd.DataFrame) -> str:
     if raw.empty or "Date" not in raw.columns:
         return datetime.now().strftime("%d-%m-%Y")
-    parsed = pd.to_datetime(raw["Date"], dayfirst=True, errors="coerce").dropna()
+    parsed = parse_moka_dates(raw["Date"]).dropna()
     if parsed.empty:
         return datetime.now().strftime("%d-%m-%Y")
     return parsed.max().strftime("%d-%m-%Y")
@@ -1180,15 +1198,11 @@ if all_uploads:
             outlet_values = sorted(set(normalize_text(raw["Outlet"])) - {""})
             outlet = ", ".join(outlet_values) if outlet_values else "-"
 
-            parsed_transaction_dates = pd.to_datetime(
-                classified["Date"], dayfirst=True, errors="coerce"
-            ).dt.date
+            parsed_transaction_dates = parse_moka_dates(classified["Date"]).dt.date
 
             raw_payment_mask = normalize_text(raw["Event Type"]).str.casefold().eq("payment")
             raw_payments = raw.loc[raw_payment_mask].copy()
-            raw_payment_dates = pd.to_datetime(
-                raw_payments["Date"], dayfirst=True, errors="coerce"
-            ).dt.date
+            raw_payment_dates = parse_moka_dates(raw_payments["Date"]).dt.date
             # Pilihan hari mengacu pada semua tanggal Payment sumber, termasuk
             # tanggal ketika seluruh item akhirnya dikeluarkan karena refund penuh.
             available_days = sorted(d for d in raw_payment_dates.dropna().unique())
@@ -1415,11 +1429,16 @@ if all_uploads:
                         daily_transactions,
                         cumulative_transactions,
                     )
+                    # Refresh the WhatsApp widget whenever the generated report changes.
+                    # Streamlit otherwise keeps the old value for a stable widget key
+                    # across reruns, even when the underlying calculations are updated.
+                    wa_key = f"wa_{scope_name}"
+                    if st.session_state.get(wa_key) != wa_text:
+                        st.session_state[wa_key] = wa_text
                     st.text_area(
                         f"Laporan WhatsApp - {scope_name}",
-                        wa_text,
                         height=440,
-                        key=f"wa_{scope_name}",
+                        key=wa_key,
                     )
 
                     generated[scope_name] = build_excel(
