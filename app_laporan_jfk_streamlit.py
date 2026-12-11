@@ -468,7 +468,17 @@ def _load_image_font(size: int, bold: bool = False):
             return ImageFont.truetype(candidate, size=size)
         except OSError:
             pass
-    return ImageFont.load_default()
+    # Pillow 10.1+ menyediakan font bawaan scalable berbasis TrueType.
+    # Gunakan ukuran yang diminta agar JPEG tidak memakai bitmap 10px
+    # ketika font sistem tidak tersedia di Streamlit Cloud.
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        # Kompatibilitas untuk Pillow lama yang belum mendukung parameter size.
+        try:
+            return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size=size)
+        except OSError:
+            return ImageFont.load_default()
 
 
 def _wrap_image_text(draw, value: Any, font, max_width: int) -> list[str]:
