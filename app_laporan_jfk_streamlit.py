@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import io
+import math
 import re
 from collections import Counter
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -15,6 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 # ============================================================
 
 APP_TITLE = "Olah Data Top 20 Produk Terlaris (Moka POS)"
+BUNDLING_FILE = Path(__file__).with_name("bundling.xlsx")
 
 MOKA_COLUMNS = [
     "Outlet", "Receipt Number", "Date", "Time", "Category", "Brand",
@@ -343,6 +346,296 @@ def clean_transactions(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, p
     matched_df = pd.DataFrame(matched_audit)
     issues_df = pd.DataFrame(issues)
     return cleaned, matched_df, issues_df
+
+
+# ============================================================
+# ALOKASI VOUCHER DAN EKSPANSI BUNDLING
+# ============================================================
+
+VOUCHER_ERL_100K_LABEL = "voucher erl 100k"
+DISKON_CUSTOM_RP_LABEL = "diskon custom rp."
+VOUCHER_ROUNDING_UNIT = 100_000
+
+
+def load_bundling_definitions() -> pd.DataFrame:
+    """Load the normalized Bundling sheet from bundling.xlsx."""
+    required = [
+        "Bundle Name", "SKU", "Items Name", "Category", "Brand",
+        "Basic - Price", "Qty per Bundle", "Bundle Price", "Status",
+    ]
+    if not BUNDLING_FILE.exists():
+        return pd.DataFrame(columns=required)
+
+    try:
+        frame = pd.read_excel(
+            BUNDLING_FILE,
+            sheet_name="Bundling",
+            dtype={"SKU": str},
+            engine="openpyxl",
+        )
+    except Exception as exc:
+        raise ValueError(
+            f"File {BUNDLING_FILE.name} tidak dapat dibaca. "
+            f"Pastikan ada sheet 'Bundling' dan file .xlsx valid. Detail: {exc}"
+        ) from exc
+
+    frame.columns = [str(column).strip() for column in frame.columns]
+    missing = [column for column in required if column not in frame.columns]
+    if missing:
+        raise ValueError(
+            "Header bundling tidak sesuai. Kolom yang belum ada: " + ", ".join(missing)
+        )
+
+    frame = frame[required].copy()
+    for column in ("Bundle Name", "SKU", "Items Name", "Category", "Brand", "Status"):
+        frame[column] = normalize_text(frame[column])
+    frame["Basic - Price"] = pd.to_numeric(frame["Basic - Price"], errors="coerce").fillna(0.0)
+    frame["Qty per Bundle"] = pd.to_numeric(frame["Qty per Bundle"], errors="coerce").fillna(1.0)
+    frame["Bundle Price"] = pd.to_numeric(frame["Bundle Price"], errors="coerce").fillna(0.0)
+    frame = frame[
+        frame["Bundle Name"].ne("")
+        & frame["SKU"].ne("")
+        & frame["Items Name"].ne("")
+        & frame["Status"].str.casefold().eq("active")
+    ].copy()
+    return frame.reset_index(drop=True)
+
+
+def _allocate_amount_by_receipt(
+    group: pd.DataFrame,
+    amount: float,
+) -> pd.Series:
+    """Allocate a receipt-level voucher to its item rows proportionally.
+
+    The preferred weight is Net Sales + Tax. If all items are fully discounted,
+    use Gross Sales + Tax; if that is also zero, use item quantity, then equal shares.
+    """
+    if amount <= 0 or group.empty:
+        return pd.Series(0.0, index=group.index, dtype="float64")
+
+    net_basis = (
+        pd.to_numeric(group["Net Sales"], errors="coerce").fillna(0.0)
+        + pd.to_numeric(group["Tax"], errors="coerce").fillna(0.0)
+    ).clip(lower=0.0)
+    if float(net_basis.sum()) > 0:
+        weights = net_basis
+    else:
+        gross_basis = (
+            pd.to_numeric(group["Gross Sales"], errors="coerce").fillna(0.0)
+            + pd.to_numeric(group["Tax"], errors="coerce").fillna(0.0)
+        ).clip(lower=0.0)
+        if float(gross_basis.sum()) > 0:
+            weights = gross_basis
+        else:
+            qty_basis = pd.to_numeric(group["Quantity"], errors="coerce").fillna(0.0).abs()
+            weights = qty_basis if float(qty_basis.sum()) > 0 else pd.Series(1.0, index=group.index)
+
+    total_weight = float(weights.sum())
+    if total_weight <= 0:
+        return pd.Series(0.0, index=group.index, dtype="float64")
+    return (weights / total_weight) * float(amount)
+
+
+def allocate_receipt_vouchers(data: pd.DataFrame) -> pd.DataFrame:
+    """Add eligible receipt-level voucher/discount values back to item rows.
+
+    Moka can combine discount names in one cell, e.g.
+    "Voucher ERL 100K, DISKON CUSTOM Rp.". Therefore use contains(), not
+    exact equality. When both apply, the receipt's Discounts total includes
+    both amounts: subtract the single Rp100,000 ERL voucher first, then
+    round only the remaining DISKON CUSTOM Rp. amount to the nearest Rp100,000.
+    """
+    result = data.copy()
+    result["Voucher_ERL_100K_Allocated"] = 0.0
+    result["Diskon_Custom_Rp_Allocated"] = 0.0
+    result["Voucher_Allocated"] = 0.0
+
+    result["_discount_label_norm"] = normalize_text(
+        result["Discount Applied"]
+    ).str.casefold()
+
+    # Date is part of the key as a safeguard against a receipt identifier reused
+    # on another date. Empty receipt numbers are kept as separate row groups.
+    result["_voucher_receipt_key"] = result["Receipt Number"].astype(str).str.strip()
+    blank_receipt = result["_voucher_receipt_key"].eq("")
+    result.loc[blank_receipt, "_voucher_receipt_key"] = [
+        f"__blank_receipt_row_{index}" for index in result.index[blank_receipt]
+    ]
+
+    group_columns = ["Date", "_voucher_receipt_key"]
+    for _, group in result.groupby(group_columns, sort=False, dropna=False):
+        labels = group["_discount_label_norm"]
+        has_erl_voucher = labels.str.contains(
+            re.escape(VOUCHER_ERL_100K_LABEL), regex=True, na=False
+        ).any()
+        has_custom_rp = labels.str.contains(
+            re.escape(DISKON_CUSTOM_RP_LABEL), regex=True, na=False
+        ).any()
+
+        # Total discount and remaining customer payment at receipt level.
+        # A fully covered voucher receipt can have a real consumption value
+        # below Rp100,000 (e.g. gross Rp94,000, discount Rp94,000, net Rp0).
+        receipt_discount_total = float(
+            pd.to_numeric(group["Discounts"], errors="coerce")
+            .fillna(0.0)
+            .sum()
+        )
+        receipt_net_total = float(
+            (
+                pd.to_numeric(group["Net Sales"], errors="coerce").fillna(0.0)
+                + pd.to_numeric(group["Tax"], errors="coerce").fillna(0.0)
+            ).sum()
+        )
+        fully_voucher_covered = (
+            abs(receipt_net_total) <= 0.01 and receipt_discount_total > 0
+        )
+
+        # Voucher ERL is still one nominal Rp100,000 voucher per receipt.
+        # When the receipt is fully covered and the actual discounts are below
+        # Rp100,000, add back only the amount actually consumed, not Rp100,000.
+        if has_erl_voucher:
+            erl_amount = (
+                min(100_000.0, max(0.0, receipt_discount_total))
+                if fully_voucher_covered else 100_000.0
+            )
+        else:
+            erl_amount = 0.0
+
+        # DISKON CUSTOM Rp. is calculated from the receipt-level Discounts total,
+        # after removing the ERL component if both labels appear together.
+        if has_custom_rp:
+            custom_discount = max(0.0, receipt_discount_total - erl_amount)
+            if fully_voucher_covered:
+                # Special rule: for a fully voucher-covered receipt (Net Sales + Tax = 0),
+                # use the actual discount amount as omzet. Do NOT round to Rp100,000.
+                custom_amount = custom_discount
+            else:
+                # For ordinary non-zero receipts retain the Rp100,000 rounding rule.
+                custom_amount = (
+                    math.floor(custom_discount / VOUCHER_ROUNDING_UNIT + 0.5)
+                    * VOUCHER_ROUNDING_UNIT
+                )
+        else:
+            custom_amount = 0.0
+
+        # For fully covered receipts where the ERL label is present without a
+        # separate custom-Rp label, erl_amount above is also the actual value used.
+
+        if erl_amount:
+            result.loc[group.index, "Voucher_ERL_100K_Allocated"] = (
+                _allocate_amount_by_receipt(group, erl_amount).values
+            )
+        if custom_amount:
+            result.loc[group.index, "Diskon_Custom_Rp_Allocated"] = (
+                _allocate_amount_by_receipt(group, custom_amount).values
+            )
+
+    result["Voucher_Allocated"] = (
+        result["Voucher_ERL_100K_Allocated"]
+        + result["Diskon_Custom_Rp_Allocated"]
+    )
+    result.drop(columns=["_discount_label_norm", "_voucher_receipt_key"], inplace=True)
+    return result
+
+
+def _normalise_bundle_key(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
+
+
+def expand_bundle_sales(
+    data: pd.DataFrame,
+    bundling_definitions: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame, int]:
+    """Replace each sold bundle row with its component SKU rows.
+
+    Financial values (including allocated vouchers) are split by component
+    Basic - Price x Qty per Bundle. The original package's total amount is
+    preserved; quantity becomes the component quantity sold.
+    """
+    required_money = [
+        "Gross Sales", "Discounts", "Refunds", "Net Sales", "Gratuity", "Tax",
+        "Voucher_ERL_100K_Allocated", "Diskon_Custom_Rp_Allocated", "Voucher_Allocated",
+    ]
+    bundle_map: dict[str, pd.DataFrame] = {}
+    if not bundling_definitions.empty:
+        for bundle_name, components in bundling_definitions.groupby("Bundle Name", sort=False):
+            bundle_map[_normalise_bundle_key(bundle_name)] = components.copy()
+
+    expanded_rows: list[dict[str, Any]] = []
+    unresolved: list[dict[str, Any]] = []
+    expanded_count = 0
+
+    for _, source_row in data.iterrows():
+        row = source_row.to_dict()
+        item_name = str(row.get("Items", "")).strip()
+        brand_name = str(row.get("Brand", "")).strip().casefold()
+        key = _normalise_bundle_key(item_name)
+        is_bundle = key in bundle_map or brand_name in {"bundle_package", "bundle package"}
+
+        if not is_bundle:
+            row.setdefault("Nama Paket Asal", "")
+            expanded_rows.append(row)
+            continue
+
+        components = bundle_map.get(key)
+        if components is None or components.empty:
+            row["Nama Paket Asal"] = item_name
+            expanded_rows.append(row)
+            unresolved.append({
+                "Jenis": "Paket bundling belum terdaftar",
+                "Tanggal": row.get("Date", ""),
+                "No. Struk": row.get("Receipt Number", ""),
+                "SKU": row.get("SKU", ""),
+                "Barang": item_name,
+                "Keterangan": (
+                    "Nama paket tidak ditemukan pada sheet Bundling di bundling.xlsx. "
+                    "Paket tetap dipertahankan sebagai baris Bundle_Package dan perlu diperbarui."
+                ),
+            })
+            continue
+
+        component_weights = (
+            pd.to_numeric(components["Basic - Price"], errors="coerce").fillna(0.0).clip(lower=0.0)
+            * pd.to_numeric(components["Qty per Bundle"], errors="coerce").fillna(1.0).clip(lower=0.0)
+        )
+        if float(component_weights.sum()) <= 0:
+            component_weights = (
+                pd.to_numeric(components["Qty per Bundle"], errors="coerce")
+                .fillna(1.0).clip(lower=0.0)
+            )
+        if float(component_weights.sum()) <= 0:
+            component_weights = pd.Series(1.0, index=components.index)
+        weights = component_weights / float(component_weights.sum())
+
+        original_qty = float(pd.to_numeric(pd.Series([row.get("Quantity", 0)]), errors="coerce").fillna(0.0).iloc[0])
+        for comp_index, (_, component) in enumerate(components.iterrows()):
+            weight = float(weights.loc[component.name])
+            component_row = dict(row)
+            component_row["Nama Paket Asal"] = item_name
+            component_row["Items"] = str(component["Items Name"])
+            component_row["SKU"] = str(component["SKU"])
+            component_row["Category"] = str(component["Category"])
+            component_row["Brand"] = str(component["Brand"])
+            component_row["Quantity"] = (
+                original_qty * float(component["Qty per Bundle"])
+            )
+            for column in required_money:
+                value = float(
+                    pd.to_numeric(
+                        pd.Series([row.get(column, 0.0)]), errors="coerce"
+                    ).fillna(0.0).iloc[0]
+                )
+                component_row[column] = value * weight
+            expanded_rows.append(component_row)
+        expanded_count += 1
+
+    result = pd.DataFrame(expanded_rows)
+    issues = pd.DataFrame(
+        unresolved,
+        columns=["Jenis", "Tanggal", "No. Struk", "SKU", "Barang", "Keterangan"],
+    )
+    return result.reset_index(drop=True), issues, expanded_count
+
 
 
 # ============================================================
@@ -683,17 +976,35 @@ def summarize_scope(data: pd.DataFrame) -> dict[str, Any]:
     summary: dict[str, Any] = {}
     for product_type in ["Buku", "Merchandise", "ATK", "Custom Amount", "Perlu Cek"]:
         subset = data[data["Tipe Produk"].eq(product_type)]
+        voucher_erl = float(subset.get(
+            "Voucher_ERL_100K_Allocated", pd.Series(0.0, index=subset.index)
+        ).sum())
+        custom_voucher = float(subset.get(
+            "Diskon_Custom_Rp_Allocated", pd.Series(0.0, index=subset.index)
+        ).sum())
         summary[product_type] = {
             "rows": int(len(subset)),
             "qty": float(subset["Quantity"].sum()),
             "gross": float((subset["Gross Sales"] + subset["Tax"]).sum()),
-            "after": float((subset["Net Sales"] + subset["Tax"]).sum()),
+            "voucher_erl_100k": voucher_erl,
+            "diskon_custom_rp": custom_voucher,
+            "voucher": voucher_erl + custom_voucher,
+            "after": float((subset["Net Sales"] + subset["Tax"]).sum()) + voucher_erl + custom_voucher,
         }
+    total_voucher_erl = float(data.get(
+        "Voucher_ERL_100K_Allocated", pd.Series(0.0, index=data.index)
+    ).sum())
+    total_custom_voucher = float(data.get(
+        "Diskon_Custom_Rp_Allocated", pd.Series(0.0, index=data.index)
+    ).sum())
     summary["Total"] = {
         "rows": int(len(data)),
         "qty": float(data["Quantity"].sum()),
         "gross": float((data["Gross Sales"] + data["Tax"]).sum()),
-        "after": float((data["Net Sales"] + data["Tax"]).sum()),
+        "voucher_erl_100k": total_voucher_erl,
+        "diskon_custom_rp": total_custom_voucher,
+        "voucher": total_voucher_erl + total_custom_voucher,
+        "after": float((data["Net Sales"] + data["Tax"]).sum()) + total_voucher_erl + total_custom_voucher,
         "transactions": int(data["Receipt Number"].nunique()),
     }
     return summary
@@ -728,6 +1039,14 @@ def build_wa_text(
             f"• Thynklab : {rupiah_wa(summary['Merchandise']['after'])}",
             f"• Suma : {rupiah_wa(summary['ATK']['after'])}",
         ])
+        voucher_erl = float(summary["Total"].get("voucher_erl_100k", 0.0))
+        custom_voucher = float(summary["Total"].get("diskon_custom_rp", 0.0))
+        if voucher_erl or custom_voucher:
+            lines.extend([
+                f"• Alokasi Voucher ERL 100K : {rupiah_wa(voucher_erl)}",
+                f"• Alokasi DISKON CUSTOM Rp. : {rupiah_wa(custom_voucher)}",
+                "(Alokasi voucher sudah termasuk dalam omzet brand dan total penjualan di atas.)",
+            ])
 
         # Jika masih ada nominal produk yang belum terklasifikasi, tampilkan agar
         # rincian kategori tetap bisa direkonsiliasi dengan total penjualan.
@@ -842,6 +1161,18 @@ def build_excel(
     export_data = data.copy()
     export_data["Total Rupiah"] = export_data["Gross Sales"] + export_data["Tax"]
     export_data["Setelah Diskon"] = export_data["Net Sales"] + export_data["Tax"]
+    export_data["Voucher ERL 100K"] = export_data.get(
+        "Voucher_ERL_100K_Allocated", pd.Series(0.0, index=export_data.index)
+    )
+    export_data["DISKON CUSTOM Rp."] = export_data.get(
+        "Diskon_Custom_Rp_Allocated", pd.Series(0.0, index=export_data.index)
+    )
+    export_data["Total Voucher Dialokasikan"] = (
+        export_data["Voucher ERL 100K"] + export_data["DISKON CUSTOM Rp."]
+    )
+    export_data["Omzet Brand"] = (
+        export_data["Setelah Diskon"] + export_data["Total Voucher Dialokasikan"]
+    )
 
     # Data transaksi pada Excel adalah Payment yang sudah dibersihkan.
     with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
@@ -856,7 +1187,11 @@ def build_excel(
 
         # ---------------- Data ----------------
         data_sheet = _write_dataframe_with_style(
-            writer, export_data, "Data", ["Gross Sales", "Discounts", "Refunds", "Net Sales", "Gratuity", "Tax", "Total Rupiah", "Setelah Diskon"]
+            writer, export_data, "Data", [
+                "Gross Sales", "Discounts", "Refunds", "Net Sales", "Gratuity", "Tax",
+                "Total Rupiah", "Setelah Diskon", "Voucher ERL 100K",
+                "DISKON CUSTOM Rp.", "Total Voucher Dialokasikan", "Omzet Brand",
+            ]
         )
         n_data = len(export_data)
         data_last = max(n_data + 1, 2)
@@ -866,6 +1201,10 @@ def build_excel(
         gross_col = col_idx["Gross Sales"]
         net_col = col_idx["Net Sales"]
         tax_col = col_idx["Tax"]
+        voucher_erl_col = col_idx["Voucher ERL 100K"]
+        custom_voucher_col = col_idx["DISKON CUSTOM Rp."]
+        total_voucher_col = col_idx["Total Voucher Dialokasikan"]
+        brand_omzet_col = col_idx["Omzet Brand"]
         for r in range(1, n_data + 1):
             excel_r = r + 1
             data_sheet.write_formula(r, total_col,
@@ -874,6 +1213,12 @@ def build_excel(
             data_sheet.write_formula(r, after_col,
                 f"={_excel_col(net_col)}{excel_r}+{_excel_col(tax_col)}{excel_r}",
                 money_fmt, float(export_data.iloc[r - 1]["Setelah Diskon"]))
+            data_sheet.write_formula(r, total_voucher_col,
+                f"={_excel_col(voucher_erl_col)}{excel_r}+{_excel_col(custom_voucher_col)}{excel_r}",
+                money_fmt, float(export_data.iloc[r - 1]["Total Voucher Dialokasikan"]))
+            data_sheet.write_formula(r, brand_omzet_col,
+                f"={_excel_col(after_col)}{excel_r}+{_excel_col(total_voucher_col)}{excel_r}",
+                money_fmt, float(export_data.iloc[r - 1]["Omzet Brand"]))
         data_sheet.set_column(0, len(export_data.columns) - 1, 16)
         for col_name in ("Items", "Category", "Brand", "Nama Produk", "Alasan Cek"):
             if col_name in col_idx:
@@ -952,22 +1297,43 @@ def build_excel(
         write_top_sheet("Top 20 Qty", top_qty, "Qty")
         write_top_sheet("Top 20 Rupiah", top_rupiah, "Total Rupiah")
 
-        # ---------------- Total per Brand ----------------
+        # ---------------- Total per Brand (termasuk voucher yang dialokasikan) ----------------
         brand_summary = (
             export_data.groupby("Brand Laporan", dropna=False)
             .agg(Qty=("Quantity", "sum"), **{"Jumlah Baris": ("SKU", "size")})
             .reset_index()
         )
         brand_money = export_data.assign(
-            _gross=export_data["Total Rupiah"], _after=export_data["Setelah Diskon"]
+            _gross=export_data["Total Rupiah"],
+            _after=export_data["Setelah Diskon"],
+            _voucher_erl=export_data["Voucher ERL 100K"],
+            _custom_voucher=export_data["DISKON CUSTOM Rp."],
+            _total_voucher=export_data["Total Voucher Dialokasikan"],
+            _brand_omzet=export_data["Omzet Brand"],
         ).groupby("Brand Laporan", dropna=False).agg(
-            **{"Total Rupiah": ("_gross", "sum"), "Setelah Diskon": ("_after", "sum")}
+            **{
+                "Total Rupiah": ("_gross", "sum"),
+                "Setelah Diskon": ("_after", "sum"),
+                "Voucher ERL 100K": ("_voucher_erl", "sum"),
+                "DISKON CUSTOM Rp.": ("_custom_voucher", "sum"),
+                "Total Voucher Dialokasikan": ("_total_voucher", "sum"),
+                "Omzet Brand": ("_brand_omzet", "sum"),
+            }
         ).reset_index()
         brand_summary = brand_summary.merge(brand_money, on="Brand Laporan", how="left")
-        brand_ws = _write_dataframe_with_style(writer, brand_summary,
-            "Total per Brand", ["Total Rupiah", "Setelah Diskon"])
+        brand_ws = _write_dataframe_with_style(
+            writer, brand_summary, "Total per Brand",
+            [
+                "Total Rupiah", "Setelah Diskon", "Voucher ERL 100K",
+                "DISKON CUSTOM Rp.", "Total Voucher Dialokasikan", "Omzet Brand",
+            ],
+        )
         brand_key_col = _excel_col(col_idx["Brand Laporan"])
         qty_key_col = _excel_col(col_idx["Quantity"])
+        voucher_erl_data_col = _excel_col(voucher_erl_col)
+        custom_voucher_data_col = _excel_col(custom_voucher_col)
+        total_voucher_data_col = _excel_col(total_voucher_col)
+        brand_omzet_data_col = _excel_col(brand_omzet_col)
         for r, row in enumerate(brand_summary.to_dict("records"), start=1):
             excel_r = r + 1
             brand_ws.write_formula(r, 1,
@@ -982,6 +1348,21 @@ def build_excel(
             brand_ws.write_formula(r, 4,
                 f"=SUMIF(Data!${brand_key_col}$2:${brand_key_col}${data_last},A{excel_r},Data!${_excel_col(after_col)}$2:${_excel_col(after_col)}${data_last})",
                 money_fmt, float(row["Setelah Diskon"]))
+            brand_ws.write_formula(r, 5,
+                f"=SUMIF(Data!${brand_key_col}$2:${brand_key_col}${data_last},A{excel_r},Data!${voucher_erl_data_col}$2:${voucher_erl_data_col}${data_last})",
+                money_fmt, float(row["Voucher ERL 100K"]))
+            brand_ws.write_formula(r, 6,
+                f"=SUMIF(Data!${brand_key_col}$2:${brand_key_col}${data_last},A{excel_r},Data!${custom_voucher_data_col}$2:${custom_voucher_data_col}${data_last})",
+                money_fmt, float(row["DISKON CUSTOM Rp."]))
+            brand_ws.write_formula(r, 7,
+                f"=SUMIF(Data!${brand_key_col}$2:${brand_key_col}${data_last},A{excel_r},Data!${total_voucher_data_col}$2:${total_voucher_data_col}${data_last})",
+                money_fmt, float(row["Total Voucher Dialokasikan"]))
+            brand_ws.write_formula(r, 8,
+                f"=SUMIF(Data!${brand_key_col}$2:${brand_key_col}${data_last},A{excel_r},Data!${brand_omzet_data_col}$2:${brand_omzet_data_col}${data_last})",
+                money_fmt, float(row["Omzet Brand"]))
+        brand_ws.set_column("A:A", 28)
+        brand_ws.set_column("B:C", 14)
+        brand_ws.set_column("D:I", 22)
 
         # ---------------- Total per Kategori ----------------
         category_summary = (
@@ -1038,7 +1419,9 @@ def build_excel(
             ("Custom Amount - Setelah Diskon", summary["Custom Amount"]["after"]),
             ("Total Qty", summary["Total"]["qty"]),
             ("Total Rupiah", summary["Total"]["gross"]),
-            ("Total Setelah Diskon", summary["Total"]["after"]),
+            ("Total Setelah Diskon + Voucher", summary["Total"]["after"]),
+            ("Voucher ERL 100K Dialokasikan", summary["Total"].get("voucher_erl_100k", 0.0)),
+            ("DISKON CUSTOM Rp. Dialokasikan", summary["Total"].get("diskon_custom_rp", 0.0)),
             ("Transaksi", summary["Total"]["transactions"]),
             ("Refund penuh dihapus", len(matched_refunds)),
             ("Temuan perlu cek", len(issues)),
@@ -1143,6 +1526,9 @@ with st.expander("Cara membuat laporan kumulatif setiap hari", expanded=True):
         - **Hari berikutnya:** unggah file **Riwayat_Moka_Kumulatif.csv** hasil unduhan hari sebelumnya bersama CSV Moka terbaru.
         - Bila laporan Moka yang diunduh sudah mencakup sejak hari pertama sampai hari berjalan, cukup unggah laporan Moka tersebut saja.
         - Baris yang tumpang tindih antarfile akan dideduplikasi. Riwayat CSV menyimpan seluruh baris sumber agar refund di hari berikutnya masih dapat dicocokkan dengan penjualan sebelumnya.
+        - File **bundling.xlsx** harus berada satu folder dengan aplikasi, memakai sheet **Bundling**.
+        - Omzet per brand memasukkan alokasi **Voucher ERL 100K** dan **DISKON CUSTOM Rp.** yang dibulatkan per struk ke kelipatan Rp100.000. Jika kedua label muncul bersama, Rp100.000 Voucher ERL dikurangi dahulu dari total Discounts agar tidak dihitung ganda. Diskon **DISKON CUSTOM %** tidak ditambahkan kembali.
+        - Penjualan paket dibagi ke produk penyusunnya menurut proporsi **Basic - Price** pada bundling.xlsx.
         """
     )
 
@@ -1178,7 +1564,19 @@ if all_uploads:
             st.warning("File terbaca, tetapi tidak ada baris transaksi.")
         else:
             cleaned, matched_refunds, issues = clean_transactions(raw)
-            classified = classify_products(cleaned)
+
+            # Add eligible voucher values back to receipt revenue, allocated to item rows.
+            with_vouchers = allocate_receipt_vouchers(cleaned)
+
+            # Expand sold bundle names into their master SKU components before brand summaries.
+            bundling_definitions = load_bundling_definitions()
+            expanded_data, bundle_issues, expanded_bundle_count = expand_bundle_sales(
+                with_vouchers, bundling_definitions
+            )
+            if not bundle_issues.empty:
+                issues = pd.concat([issues, bundle_issues], ignore_index=True)
+
+            classified = classify_products(expanded_data)
             review_items = classified[classified["Perlu Dicek"]].copy()
             if not review_items.empty:
                 review_issues = []
@@ -1241,6 +1639,19 @@ if all_uploads:
 
             st.subheader("Pemeriksaan file sumber")
             st.dataframe(pd.DataFrame(source_notes), use_container_width=True, hide_index=True)
+            active_bundle_count = (
+                int(bundling_definitions["Bundle Name"].nunique())
+                if not bundling_definitions.empty else 0
+            )
+            st.caption(
+                f"Database bundling aktif: {active_bundle_count} paket | "
+                f"Baris penjualan paket yang diurai: {expanded_bundle_count}. "
+                "Nilai paket dibagi ke SKU komponen berdasarkan proporsi Basic - Price master."
+            )
+            st.caption(
+                "Omzet per brand mencakup Net Sales + Tax + alokasi Voucher ERL 100K "
+                "dan DISKON CUSTOM Rp. (dibulatkan per struk ke kelipatan Rp100.000)."
+            )
             metric1, metric2, metric3, metric4 = st.columns(4)
             metric1.metric("Baris sumber kumulatif", f"{len(raw):,}")
             metric2.metric("Payment setelah pembersihan", f"{len(classified):,}")
